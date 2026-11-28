@@ -345,13 +345,17 @@ export class ZoteroAPI {
   }
 
   /**
-   * Select an item in Zotero
+   * Select an item in Zotero.
+   *
+   * Zotero's selectItem() is async and ends by switching to the library tab.
+   * A caller that opens a reader next must await this first, or the switch
+   * lands after the reader opens and leaves it behind the library.
    */
-  selectItem(itemId: number): void {
+  async selectItem(itemId: number): Promise<void> {
     try {
       const pane = Zotero.getActiveZoteroPane();
       if (pane) {
-        pane.selectItem(itemId);
+        await pane.selectItem(itemId);
       }
     } catch (error) {
       debug(`Failed to select item ${itemId}: ${error}`);
@@ -359,13 +363,13 @@ export class ZoteroAPI {
   }
 
   /**
-   * Select multiple items in Zotero
+   * Select multiple items in Zotero. Async for the same reason as selectItem().
    */
-  selectItems(itemIds: number[]): void {
+  async selectItems(itemIds: number[]): Promise<void> {
     try {
       const pane = Zotero.getActiveZoteroPane();
       if (pane && itemIds.length > 0) {
-        pane.selectItems(itemIds);
+        await pane.selectItems(itemIds);
       }
     } catch (error) {
       debug(`Failed to select items: ${error}`);
