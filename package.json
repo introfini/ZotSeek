@@ -1,6 +1,6 @@
 {
   "name": "zotseek",
-  "version": "1.22.7",
+  "version": "1.22.8",
   "description": "ZotSeek - Semantic Search for Zotero using local AI embeddings",
   "author": "José Fernandes",
   "license": "MIT",
