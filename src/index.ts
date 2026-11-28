@@ -25,7 +25,6 @@ import { getString } from './utils/locale';
 // Use stable progress window from toolkit to avoid crashes
 import { StableProgressWindow, showQuickNotification } from './utils/stable-progress';
 // UI components
-import { searchDialog } from './ui/search-dialog';
 import { searchDialogWithVTable } from './ui/search-dialog-with-vtable';
 import { similarDocumentsWrapper } from './ui/similar-documents-wrapper';
 import { toolbarButton } from './ui/toolbar-button';
