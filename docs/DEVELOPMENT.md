@@ -92,13 +92,13 @@ ZotSeek targets Zotero 8 and newer:
   "applications": {
     "zotero": {
       "strict_min_version": "7.999",
-      "strict_max_version": "10.0.*"
+      "strict_max_version": "11.*"
     }
   }
 }
 ```
 
-> ⚠️ This guide targets **Zotero 8, 9 and 10**. Earlier Zotero versions use a different structure and are no longer supported.
+> ⚠️ This guide targets **Zotero 8, 9, 10 and 11**. Earlier Zotero versions use a different structure and are no longer supported.
 
 ---
 
@@ -184,7 +184,7 @@ Create `manifest.json`:
       "id": "zotseek@zotero.org",
       "update_url": "https://example.com/update.json",
       "strict_min_version": "7.999",
-      "strict_max_version": "10.0.*"
+      "strict_max_version": "11.*"
     }
   }
 }
@@ -231,10 +231,12 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
   };
   ctx._globalThis = ctx;
 
-  // Load the main script into the context
-  Services.scriptloader.loadSubScript(
+  // Load the main script into the context. Firefox 153 (Zotero 11) refuses
+  // file: and jar:file: URLs unless allowUnsafeURL is passed; earlier
+  // versions ignore the option.
+  Services.scriptloader.loadSubScriptWithOptions(
     `${rootURI}content/scripts/index.js`,
-    ctx
+    { target: ctx, allowUnsafeURL: true }
   );
 
   // Initialize the plugin (it attaches itself to Zotero.ZotSeek)

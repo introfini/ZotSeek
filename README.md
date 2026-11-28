@@ -2,7 +2,7 @@
 
 Find similar papers by **meaning**, not just keywords. 100% local, no data leaves your machine. Now with a built-in **MCP server** for AI agents.
 
-> **Status:** ✅ Stable release · Zotero 8, 9 & 10 · Transformers.js running locally
+> **Status:** ✅ Stable release · Zotero 8, 9, 10 & 11 beta · Transformers.js running locally
 >
 > **New:** 🤖 **MCP server built in** — Claude Code, Codex, and any MCP client can search your library and cite papers with links that open straight to the matched PDF page. Fully local, read-only, opt-in. [Set it up in one line →](docs/MCP.md)
 >
@@ -587,7 +587,7 @@ These are third-party projects, maintained by their authors and released under t
 
 ### For Users
 
-**Requirements:** Zotero 8.0 or newer (Zotero 9 and Zotero 10 supported).
+**Requirements:** Zotero 8.0 or newer (Zotero 9 and Zotero 10 supported; ready for Zotero 11, currently in beta).
 
 1. Download the latest `zotseek-X.Y.Z.xpi` from the [Releases page](https://github.com/introfini/ZotSeek/releases/latest).
 2. In Zotero, open **Tools → Plugins**.

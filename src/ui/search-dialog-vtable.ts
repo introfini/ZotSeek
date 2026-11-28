@@ -1283,7 +1283,7 @@ export class ZotSeekDialogVTable {
   ): Promise<void> {
     try {
       if (annotation?.annotationKey && annotation.attachmentKey) {
-        this.zoteroAPI.selectItem(itemId);
+        await this.zoteroAPI.selectItem(itemId);
         if (await openAnnotation(itemId, annotation.attachmentKey, annotation.annotationKey)) {
           this.logger.info(`Opened annotation ${annotation.annotationKey} of item ${itemId}`);
           return;
@@ -1301,8 +1301,10 @@ export class ZotSeekDialogVTable {
         this.logger.warn(`Note ${noteKey} of item ${itemId} is gone; selecting the item instead`);
       }
 
-      // Select the item in the library
-      this.zoteroAPI.selectItem(itemId);
+      // Select the item in the library, and wait for it: the selection ends
+      // by switching to the library tab, which must happen before the reader
+      // opens, not after
+      await this.zoteroAPI.selectItem(itemId);
 
       // If we have a page number, open PDF to that page
       if (pageNumber) {

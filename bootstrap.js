@@ -38,9 +38,11 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
   // Load the main script
   Zotero.debug("[ZotSeek Bootstrap] Loading main script...");
   try {
-    Services.scriptloader.loadSubScript(
+    // Firefox 153 (Zotero 11) refuses file: and jar:file: URLs here unless
+    // allowUnsafeURL is passed; earlier versions ignore the option.
+    Services.scriptloader.loadSubScriptWithOptions(
       `${rootURI}content/scripts/index.js`,
-      ctx
+      { target: ctx, allowUnsafeURL: true }
     );
     Zotero.debug("[ZotSeek Bootstrap] Main script loaded");
   } catch (e) {
