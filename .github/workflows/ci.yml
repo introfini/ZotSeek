@@ -37,7 +37,12 @@ jobs:
           node-version: 22
           cache: npm
 
+      # onnxruntime-node (a dependency of Transformers.js) downloads CUDA
+      # binaries on Linux at install time, and that download has started to
+      # return 404. Nothing here runs ONNX in Node, so skip it.
       - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
 
       # Type errors never fail the build: esbuild strips types without checking
       # them. Compares against scripts/typecheck-baseline.json.
