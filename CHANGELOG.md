@@ -2,6 +2,23 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
+## [1.22.8] - 2026-11-28
+
+### Changed
+- ZotSeek now declares itself compatible with Zotero 11 (`strict_max_version` is `11.*`). Zotero 11 reached feature freeze on 2026-11-27 and is still in beta; this version was tested on 11.0-beta.6 and on Zotero 10.0.9. A stable Zotero build disables a plugin whose declared maximum is below its own version, so without this change ZotSeek would have been switched off on the day Zotero 11 is released. Nothing changes on Zotero 8, 9 or 10.
+- The plugin's main script is now loaded in the way Firefox 153, the platform under Zotero 11, requires for a script that comes from a plugin's own files. The Zotero 11 betas still accept the older call through a setting that Zotero has said it will turn off; with that setting off, ZotSeek would not have started at all.
+
+### Fixed
+- Opening a search result that has a page, or one found through an annotation, now leaves the PDF in front. The reader opened and Zotero then switched back to the library tab, so the PDF was open but hidden behind the library. ZotSeek asked Zotero to select the item in the library and opened the reader without waiting for the selection to finish, and Zotero ends a selection by bringing the library tab forward.
+
+### Technical
+- `bootstrap.js` calls `Services.scriptloader.loadSubScriptWithOptions(url, { target, allowUnsafeURL: true })` instead of `loadSubScript()`. Verified on 11.0-beta.6 with `security.allow_unsafe_subscript_loads` set to false: `loadSubScript()` throws "Trying to load untrusted URI", the new call loads. Firefox 140 (Zotero 8 to 10) ignores the extra option.
+- `zoteroAPI.selectItem()` and `selectItems()` return a promise, and the search dialog awaits it before it opens the reader.
+- `GET /zotseek/open?target=select` no longer calls `Zotero_Tabs.select('zotero-pane')`. `ZoteroPane.selectItems()` brings the library tab forward itself in Zotero 8 to 11, and in Zotero 11 a library tab has that id only by default.
+- Removed `checked="false"` from three checkboxes in the settings pane. On Firefox 153 a boolean XUL attribute counts by presence, so the value `"false"` means checked. The checkboxes are set from the preferences when the pane loads, so nothing was visibly wrong.
+- Removed dead code: the first search dialog (`src/ui/search-dialog.ts`, `content/searchDialog.xhtml`), imported but never opened, whose inline script Zotero 11 is going to stop running, and `src/utils/progress-toolkit.ts`, which nothing imported.
+- `test/zotero-11-compat.test.ts` pins the loader call, the absence of boolean attributes written as `"false"` and the absence of the `'zotero-pane'` tab id in the source.
+
 ## [1.22.7] - 2026-11-15
 
 ### Fixed

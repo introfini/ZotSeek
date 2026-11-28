@@ -11,7 +11,9 @@
  * browsers, and curl alike.
  *
  * Mirrors Zotero's own zotero:// protocol handlers: select uses
- * Zotero_Tabs.select('zotero-pane') + ZoteroPane.selectItems; pdf uses
+ * ZoteroPane.selectItems, which switches to the library tab itself (the tab
+ * id is 'zotero-pane' up to Zotero 10 and varies from Zotero 11, so it is
+ * never named here); pdf uses
  * Zotero.FileHandlers.open(item, {location: {pageIndex: page - 1}})
  * (pageIndex is 0-based; our page param is the 1-based page number), or
  * {location: {annotationID}} to open on an annotation of that attachment.
@@ -122,7 +124,6 @@ async function performOpenAction(params: OpenParams): Promise<string | null> {
   if (params.target === 'select') {
     const zp = Zotero.getActiveZoteroPane?.() || win?.ZoteroPane;
     if (!zp) return 'No Zotero window is open.';
-    try { win?.Zotero_Tabs?.select?.('zotero-pane'); } catch { /* ignore */ }
     await zp.selectItems([itemID]);
   } else {
     const item = Zotero.Items.get(itemID);
