@@ -909,8 +909,7 @@ Measured against the previous filter on 100 random PDFs that were not used for t
 | | Before | After |
 |---|---|---|
 | Body text skipped (pages 2 up to the references) | 5.5% | 0.3% |
-| Text after the header indexed, articles (includes appendices and bios) | 39.6% | 25.5% |
-| Pages after the references with prose and no chunk | 12 | 0 |
+| Text after the header indexed, articles (includes appendices and bios) | 39.6% | 25.6% |
 | Papers at the 100-chunk cap | 33 | 29 |
 
 Before this, a references header was only recognised when it happened to stand alone (blank-line text or a header that ended its page), and then every later page was skipped; citation patterns such as `(2021).`, `Vol. 12` or `doi:` ran on every paragraph and dropped whole merged paragraphs of body text for a single hit.
