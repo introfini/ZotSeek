@@ -2174,8 +2174,8 @@ export class VectorStoreSQLite {
     ]);
     if (!pk || Number(pk) <= 0) return null;
 
-    // Parallel single-column reads: multi-column SELECTs can come back empty
-    // in Zotero 8 (see the Zotero DB quirk in CLAUDE.md).
+    // Parallel single-column reads: queryAsync() can return no rows for a
+    // multi-column SELECT in Zotero 8.
     const groupSql = (col: string) =>
       `SELECT ${col} FROM ${DB_NAME}.chunks WHERE item_pk = ? AND model_id = ?
         GROUP BY text_source ORDER BY text_source`;
