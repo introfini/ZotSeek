@@ -9,6 +9,13 @@
  * - full: Title + Abstract + PDF sections (thorough, for deep research)
  */
 
+import {
+  findReferencesHeader,
+  splitAtReferencesHeader,
+  isReferenceBlock,
+  startsWithNumberedEntry,
+} from './references';
+
 export interface Chunk {
   index: number;
   text: string;
@@ -916,8 +923,12 @@ export interface PageText {
  * - \n = paragraph break (detected by pdf-worker's paragraph detection)
  *
  * This function respects these markers for accurate paragraph extraction.
+ *
+ * In practice PDFWorker never emits a blank line, so strategy 1 does not
+ * apply to its output and strategy 2 merges any line that does not end a
+ * sentence into the next one (issue #68). Exported for eval scripts only.
  */
-function extractParagraphsFromPage(pageText: string): string[] {
+export function extractParagraphsFromPage(pageText: string): string[] {
   // Normalize: remove form feeds (page breaks within a page shouldn't exist)
   // and normalize line endings
   const normalized = pageText
@@ -1119,33 +1130,15 @@ export function chunkDocumentWithPagesEx(
     return 'content';
   };
 
-  // Detect if we've reached the References/Bibliography section
-  const isReferencesHeader = (text: string): boolean => {
-    const firstLine = text.split('\n')[0].trim().toLowerCase();
-    // Match common reference section headers
-    return /^(references?|bibliography|works?\s*cited|literature\s*cited|citations?)$/i.test(firstLine) ||
-           /^\d+\.?\s*(references?|bibliography)$/i.test(firstLine);
-  };
-
-  // Detect if text looks like a citation/reference entry
-  const isReferenceEntry = (text: string): boolean => {
-    // References typically have: Author, A. B. (Year). Title...
-    // Or numbered: [1] Author...
-    const patterns = [
-      /^\[\d+\]/,                                    // [1] style
-      /^\d+\.\s+[A-Z]/,                             // 1. Author style
-      /^[A-Z][a-z]+,\s*[A-Z]\.\s*[A-Z]?\.\s*\(/,   // Smith, J. A. (
-      /\(\d{4}[a-z]?\)\./,                          // (2021). or (2021a).
-      /doi:\s*10\./i,                               // DOI pattern
-      /https?:\/\/doi\.org/i,                       // DOI URL
-      /pp\.\s*\d+[-–]\d+/,                          // pp. 123-456
-      /Vol\.\s*\d+/i,                               // Vol. 12
-    ];
-    return patterns.some(p => p.test(text));
-  };
-
-  // Track if we've entered the references section
-  let inReferencesSection = false;
+  // From a references header on, the rest of the document is the references
+  // region (issue #68). The header is found on the page's raw lines, because
+  // extractParagraphsFromPage merges it into its neighbours, and the one
+  // paragraph that holds it is split there. Inside the region only reference
+  // blocks are dropped, so appendices and later chapters are still indexed;
+  // outside it only numbered entries with an author and a year are, so cited
+  // sentences and numbered lists in the body are kept. Every other paragraph
+  // keeps its exact text, which the content hash and embedding reuse rely on.
+  let inReferencesRegion = false;
 
   // Process each page and extract paragraphs using robust extraction
   for (const page of pages) {
@@ -1153,35 +1146,32 @@ export function chunkDocumentWithPagesEx(
       wasTruncated = true;
       break;
     }
-    if (inReferencesSection) break; // Stop processing if we've hit references
 
-    // Skip pages with very little text
-    if (page.text.trim().length < 100) continue;
+    const header = inReferencesRegion ? null : findReferencesHeader(page.text);
+
+    // Skip pages with very little text (a short page can still open the region)
+    if (page.text.trim().length < 100) {
+      if (header) inReferencesRegion = true;
+      continue;
+    }
 
     // Use robust paragraph extraction
-    const paragraphs = extractParagraphsFromPage(page.text);
+    let paragraphs = extractParagraphsFromPage(page.text);
+    let regionStart = inReferencesRegion ? 0 : paragraphs.length;
+    if (header) {
+      ({ paragraphs, regionStart } = splitAtReferencesHeader(paragraphs, header));
+    }
 
     let paragraphIdx = 0;
-    for (const para of paragraphs) {
+    for (let i = 0; i < paragraphs.length; i++) {
+      const para = paragraphs[i];
       if (chunks.length >= opts.maxChunks) {
         wasTruncated = true;
         break;
       }
 
-      // Check if we've hit the references section
-      if (!inReferencesSection && isReferencesHeader(para)) {
-        inReferencesSection = true;
-        // Skip the rest of this document
-        break;
-      }
-
-      // Skip if we're in references section
-      if (inReferencesSection) {
-        break; // Skip all remaining pages too
-      }
-
-      // Skip reference-like entries (in case header was missed)
-      if (isReferenceEntry(para)) {
+      const isReference = i >= regionStart ? isReferenceBlock(para) : startsWithNumberedEntry(para);
+      if (isReference) {
         paragraphIdx++;
         continue;
       }
@@ -1266,6 +1256,9 @@ export function chunkDocumentWithPagesEx(
 
       paragraphIdx++;
     }
+
+    // A header the split could not place opens the region from the next page
+    if (header) inReferencesRegion = true;
   }
 
   // Enforce character limit as safety net (token estimates can undercount for dense text)
