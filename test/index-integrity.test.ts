@@ -2,7 +2,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   REPAIR_VERSION, itemIdFromChunkId, planBatchWrites, inferIndexedMode, shouldIncludeNotes,
-  repairReasons, keepExistingOnEmptyFullExtraction, canRunRepair, parseVersionMap,
+  repairReasons, keepExistingOnEmptyFullExtraction, keepExistingWhenFileMissing, canRunRepair, parseVersionMap,
   decideRepairOffer, recordRepairOutcome, emptyRepairSummary, estimateRepairMinutes, repairDurationArgs,
 } from '../src/core/index-integrity';
 
@@ -64,6 +64,14 @@ describe('guards', () => {
     assert.equal(keepExistingOnEmptyFullExtraction('full', true, true), false);
     assert.equal(keepExistingOnEmptyFullExtraction('full', false, false), false);
     assert.equal(keepExistingOnEmptyFullExtraction('abstract', false, true), false);
+  });
+  test('keeps a Full Document item whose PDF or snapshot file is not on this computer', () => {
+    // Zotero would serve its full-text cache instead, chunked without pages.
+    assert.equal(keepExistingWhenFileMissing('full', [true, false]), true);
+    assert.equal(keepExistingWhenFileMissing('full', [false]), true);
+    assert.equal(keepExistingWhenFileMissing('full', [true, true]), false);
+    assert.equal(keepExistingWhenFileMissing('full', []), false);
+    assert.equal(keepExistingWhenFileMissing('abstract', [false]), false);
   });
   test('the repair runs only for the model in its scope', () => {
     assert.equal(canRunRepair('nomic-embed-text-v1.5', 'nomic-embed-text-v1.5'), true);

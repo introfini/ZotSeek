@@ -130,6 +130,23 @@ export function keepExistingOnEmptyFullExtraction(
   return mode === 'full' && itemHasPdf && !extractedHasDocumentChunks;
 }
 
+/**
+ * A Full Document item with a PDF or snapshot whose file is not on this
+ * computer right now (a linked file on a disconnected drive, a file the sync
+ * has not downloaded) cannot be read the way it was indexed. For a PDF,
+ * Zotero hands back its full-text cache instead, which is chunked with
+ * estimated page numbers; a missing snapshot gives no text at all, and the next repair would
+ * then take the item for abstract-only. Either way the item is kept as is.
+ *
+ * `documentFileExists` has one entry per PDF or snapshot attachment.
+ */
+export function keepExistingWhenFileMissing(
+  mode: 'full' | 'abstract',
+  documentFileExists: readonly boolean[],
+): boolean {
+  return mode === 'full' && documentFileExists.some((exists) => !exists);
+}
+
 /** A repair runs only for the model it was started for. */
 export function canRunRepair(scopeModelId: string, activeModelId: string): boolean {
   return !!scopeModelId && scopeModelId === activeModelId;

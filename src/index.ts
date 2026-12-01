@@ -36,7 +36,7 @@ import { identityFromItem, libraryKeyFromLocalID, localItemIDFromIdentity } from
 import { getActiveModelId } from './core/model-registry';
 import {
   itemIdFromChunkId, planBatchWrites, DOCUMENT_TEXT_SOURCES, canRunRepair, inferIndexedMode,
-  shouldIncludeNotes, repairReasons, keepExistingOnEmptyFullExtraction, emptyRepairSummary,
+  shouldIncludeNotes, repairReasons, keepExistingOnEmptyFullExtraction, keepExistingWhenFileMissing, emptyRepairSummary,
   RepairSummary, parseVersionMap, recordRepairOutcome, estimateRepairMinutes,
   decideRepairOffer, REPAIR_VERSION, repairDurationArgs,
 } from './core/index-integrity';
@@ -429,6 +429,53 @@ const DOCUMENT_CHUNK_TYPES = DOCUMENT_TEXT_SOURCES;
  * the case this is used to detect, so file existence is deliberately not part
  * of the test.
  */
+/**
+ * Whether the file of each PDF or snapshot attachment of the item is on this
+ * computer, one entry per attachment. Linked URLs have no file and are left
+ * out; an attachment whose check fails counts as missing.
+ */
+async function documentFilesPresent(item: any): Promise<boolean[]> {
+  const present: boolean[] = [];
+  for (const attId of (item?.getAttachments?.() || []) as number[]) {
+    const att = await Zotero.Items.getAsync(attId);
+    if (!att || !att.isAttachment?.()) continue;
+    if (!(att.isPDFAttachment() || att.isSnapshotAttachment())) continue;
+    if (att.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) continue;
+    try {
+      present.push(!!(await att.fileExists()));
+    } catch {
+      present.push(false);
+    }
+  }
+  return present;
+}
+
+/**
+ * Auto-index batches that arrive while another run holds the indexer. The
+ * auto-index queue has already let go of them, and a repair can run for
+ * hours, so they wait here and are indexed when that run ends.
+ */
+const deferredAutoIndexIds = new Set<number>();
+
+/**
+ * Index the deferred batch now that the indexer is free. Called from the
+ * finally of every run; the timeout lets that finally return first. Items
+ * trashed or erased meanwhile are dropped. Module-level (pitfall #6).
+ */
+function flushDeferredAutoIndex(index: (items: any[]) => Promise<void>): void {
+  if (deferredAutoIndexIds.size === 0) return;
+  const ids = [...deferredAutoIndexIds];
+  deferredAutoIndexIds.clear();
+  setTimeout(() => {
+    Zotero.Items.getAsync(ids)
+      .then((items: any[]) => {
+        const valid = items.filter((i: any) => i && !i.deleted && !i.isNote() && !i.isAttachment());
+        return valid.length > 0 ? index(valid) : undefined;
+      })
+      .catch((e: any) => Zotero.debug(`[ZotSeek] Deferred auto-index failed: ${e?.message || e}`));
+  }, 0);
+}
+
 async function hasPDFAttachment(item: any): Promise<boolean> {
   try {
     const attachmentIDs: number[] = item?.getAttachments?.() || [];
@@ -637,6 +684,11 @@ async function runIndexRepair(ctx: RepairContext): Promise<{ summary: RepairSumm
         summary.checked++;
 
         const mode = inferIndexedMode(profile);
+        if (mode === 'full' && keepExistingWhenFileMissing(mode, await documentFilesPresent(item))) {
+          summary.keptUnreachable++;
+          logger.warn(`Repair: kept item ${item.key} as is, a PDF or snapshot file is not on this computer`);
+          continue;
+        }
         const extracted = await textExtractor.extractChunksFromItem(item, mode, {
           ...getChunkOptionsFromPrefs(Zotero),
           includeNotes: shouldIncludeNotes(profile),
@@ -2225,6 +2277,7 @@ class ZotSeekPlugin {
       this.showAlert(getString('repair-failed', { error: message }));
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 
@@ -2627,6 +2680,7 @@ class ZotSeekPlugin {
       }
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 
@@ -2636,7 +2690,8 @@ class ZotSeekPlugin {
    */
   private async indexItemsSilent(items: any[]): Promise<void> {
     if (this.indexing) {
-      this.logger.debug('Indexing already in progress, skipping auto-index');
+      for (const item of items) if (item?.id != null) deferredAutoIndexIds.add(item.id);
+      this.logger.debug(`Indexing already in progress: ${items.length} auto-index item(s) deferred until it ends`);
       return;
     }
 
@@ -2827,6 +2882,7 @@ class ZotSeekPlugin {
       progressWin.startCloseTimer(4000);
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 
@@ -3153,6 +3209,7 @@ class ZotSeekPlugin {
       progressWin.startCloseTimer(4000);
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 

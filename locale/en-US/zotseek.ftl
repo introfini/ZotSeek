@@ -338,7 +338,7 @@ zotseek-repair-summaryChunks = { $embedded } { $embedded ->
 zotseek-repair-summarySkipped = { $count } { $count ->
     [one] item
    *[other] items
-} skipped (deleted, unreadable or PDF unavailable)
+} skipped (deleted, unreadable, or file not on this computer)
 zotseek-repair-summaryRetry = { $retry ->
     [one] 1 item had a passage that failed to embed; it will be retried on the next run
    *[other] { $retry } items had a passage that failed to embed; they will be retried on the next run

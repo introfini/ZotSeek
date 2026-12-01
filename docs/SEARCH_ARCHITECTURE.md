@@ -812,13 +812,15 @@ per item:
   missing / trashed ─────────────────────────────► skipped, counted
   getItemChunkProfile()  hash, chunk count by text_source, note chunks without note_key
         │
+        ├── full mode, a PDF or snapshot file not on this computer ──► kept as is
+        │
         ▼
   extract the way it was indexed:
     mode  = 'full' if it has content/methods/findings chunks, else 'abstract'
     notes = only if it already has note chunks (ChunkOptions.includeNotes)
     chunk size and cap from the current preferences
         │
-        ├── full mode, no document text, item has a PDF ───► kept as is (PDF unreachable)
+        ├── full mode, no document text, item has a PDF ───► kept as is (PDF unreadable)
         │
         ▼
   repairReasons(profile, extracted)
@@ -828,6 +830,10 @@ per item:
                 ▼
         embedChunksWithReuse → buildBatchWrite → putBatch(replaceItems)
 ```
+
+The file check comes before extraction because extraction does not fail on a missing PDF. `getFullTextByPage()` gets nothing from `PDFWorker`, and the fallback `getFullText()` reads `attachment.attachmentText`, which for a PDF returns Zotero's full-text cache whether or not the file exists. The item would be rewritten from that text with estimated page numbers and different chunk boundaries, and recorded as current. A missing snapshot gives no text at all, so the item would drop to its summary chunk and the next repair would infer abstract mode for it. `keepExistingWhenFileMissing()` keeps any Full Document item with a PDF or snapshot attachment whose `fileExists()` is false.
+
+Auto-index batches that arrive while the pass (or any other run) holds the indexer are not dropped: `indexItemsSilent()` adds them to a deferred set, and the `finally` of every run hands them back to auto-indexing once the indexer is free.
 
 The pass is conservative by design: it repairs what is in the index and never resyncs it to today's preferences. Following the current `indexingMode` would strip the full text of every item if the setting had moved to Abstract, and following `indexNotes` would delete note chunks; a deliberate resync is clearing and re-indexing. Adding notes to items without them stays the job of the notes backfill.
 

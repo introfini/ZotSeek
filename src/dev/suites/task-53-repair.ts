@@ -133,6 +133,9 @@ selfTest.register('task-53-repair', async () => {
   const full = pool.find((c) => c.full && c.distinct && c.count >= 5 && c.notes === 0);
   const noted = pool.find((c) => c.notes > 0 && c !== full);
   const plain = pool.find((c) => c !== full && c !== noted);
+  const taken = (c: Candidate) => [full, noted, plain].includes(c);
+  const offline = pool.find((c) => c.full && c.count >= 3 && c.notes === 0 && !taken(c));
+  const deferred = pool.find((c) => !taken(c) && c !== offline);
   const results: Scenario[] = [];
 
   try {
@@ -195,9 +198,57 @@ selfTest.register('task-53-repair', async () => {
       assertEq(await indexedAt(plain!.pk, modelId), before, 'indexed_at not bumped');
     }));
     results.push(await offerScenario(modelId));
+
+    results.push(await scenario('a Full Document item whose file is not on this computer is kept as is', async () => {
+      assertTrue(!!offline, 'needs an untouched full-mode item with 3+ chunks and no notes');
+      // A linked PDF on a disconnected drive: the file is gone, Zotero's
+      // full-text cache is not. Simulated on the cached attachment objects.
+      const atts = (offline!.item.getAttachments() as number[]).map((id) => Zotero.Items.get(id))
+        .filter((a: any) => a && (a.isPDFAttachment() || a.isSnapshotAttachment()));
+      assertTrue(atts.length > 0, 'needs a PDF or snapshot attachment');
+      try {
+        for (const a of atts) a.fileExists = async () => false;
+        await Zotero.DB.queryAsync(
+          `DELETE FROM ${DB}.chunks WHERE item_pk = ? AND model_id = ?
+             AND chunk_index = (SELECT MAX(chunk_index) FROM ${DB}.chunks WHERE item_pk = ? AND model_id = ?)`,
+          [offline!.pk, modelId, offline!.pk, modelId]);
+        const { summary } = await repair([offline!.item]);
+        assertEq(summary.keptUnreachable, 1, 'kept as unreachable');
+        assertEq(summary.repaired, 0, 'not rewritten from the cache');
+        assertEq(await chunkCount(offline!.pk, modelId), offline!.count - 1, 'chunks untouched');
+      } finally {
+        for (const a of atts) delete a.fileExists;
+      }
+    }));
+
+    results.push(await scenario('an auto-index batch that arrives during a run is indexed when it ends', async () => {
+      assertTrue(!!deferred && !!plain, 'needs two more untouched items');
+      const plugin = Zotero.ZotSeek;
+      const hash = async () => String(await Zotero.DB.valueQueryAsync(
+        `SELECT content_hash FROM ${DB}.item_models WHERE item_pk = ? AND model_id = ?`, [deferred!.pk, modelId]));
+      await Zotero.DB.queryAsync(
+        `UPDATE ${DB}.item_models SET content_hash = 'task-53-stale' WHERE item_pk = ? AND model_id = ?`,
+        [deferred!.pk, modelId]);
+      plugin.indexing = true;
+      try {
+        await plugin.indexItemsSilent([deferred!.item]);
+      } finally {
+        plugin.indexing = false;
+      }
+      assertEq(await hash(), 'task-53-stale', 'nothing indexed while the run holds the indexer');
+      await plugin.runRepairWithProgress(modelId, [plain!.item]);
+      for (let i = 0; i < 60 && (await hash()) === 'task-53-stale'; i++) await Zotero.Promise.delay(500);
+      assertTrue((await hash()) !== 'task-53-stale', 'the deferred item was indexed after the run');
+    }));
   } finally {
     // Safety net: put back anything a failed scenario left damaged.
-    for (const c of [full, noted].filter(Boolean) as Candidate[]) {
+    if (deferred) {
+      const stale = await Zotero.DB.valueQueryAsync(
+        `SELECT 1 FROM ${DB}.item_models WHERE item_pk = ? AND model_id = ? AND content_hash = 'task-53-stale'`,
+        [deferred.pk, modelId]);
+      if (stale) await repair([deferred.item]);
+    }
+    for (const c of [full, noted, offline].filter(Boolean) as Candidate[]) {
       const nulls = Number(await Zotero.DB.valueQueryAsync(
         `SELECT COUNT(*) FROM ${DB}.chunks WHERE item_pk = ? AND model_id = ? AND text_source = 'note' AND note_key IS NULL`,
         [c.pk, modelId]));
