@@ -34,6 +34,7 @@ import { itemTreeIndexColumn } from './ui/item-tree-column';
 import { preferencesManager } from './ui/preferences';
 import { identityFromItem, libraryKeyFromLocalID, localItemIDFromIdentity } from './core/identity-resolver';
 import { getActiveModelId } from './core/model-registry';
+import { itemIdFromChunkId, planBatchWrites } from './core/index-integrity';
 import { splitReusable, ReuseCandidate, StoredEmbeddings } from './core/embedding-reuse';
 import { initServerManager, shutdownServerManager } from './server/server-manager';
 import { registerModelsResourceSubstitution, verifyModelsResourceSubstitution } from './core/model-download';
@@ -61,6 +62,7 @@ import './dev/suites/task-42c-server-client';
 import './dev/suites/task-47-z10-db-hooks';
 import './dev/suites/task-44-hybrid-backfill';
 import './dev/suites/task-53-store';
+import './dev/suites/task-53-partial-write';
 import { collectCollectionItems } from './utils/collection-items';
 import { collectNoteBackfillItems, NoteBackfillDeps } from './utils/note-backfill';
 import { identityFromNotifierData } from './core/notifier-identity';
@@ -163,7 +165,12 @@ interface ChunkForEmbedding { id: string; text: string; title: string; }
 interface EmbedChunksResult {
   embeddings: Map<string, { embedding: number[]; modelId: string }>;
   failedChunks: number;
+  /** Titles, for the progress popup and the log. */
   failedItems: Set<string>;
+  /** Items with at least one failed chunk (#53): never recorded as indexed. */
+  failedItemIds: Set<number>;
+  /** Chunks taken from the store instead of embedded (embedChunksWithReuse only). */
+  reused: number;
 }
 
 // One HTTP request carries up to this many chunks on the server runtime.
@@ -192,6 +199,7 @@ async function embedChunks(
   const embeddings = new Map<string, { embedding: number[]; modelId: string }>();
   let failedChunks = 0;
   const failedItems = new Set<string>();
+  const failedItemIds = new Set<number>();
 
   if (embeddingPipeline.isServerBacked()) {
     const modelId = getActiveModelId();
@@ -201,24 +209,31 @@ async function embedChunks(
       group.forEach((c, j) => embeddings.set(c.id, { embedding: vectors[j], modelId }));
       await onProgress(Math.min(i + group.length, chunks.length));
     }
-    return { embeddings, failedChunks, failedItems };
+    return { embeddings, failedChunks, failedItems, failedItemIds, reused: 0 };
   }
+
+  // An empty result is a failure like a thrown one: before #53 it dropped the
+  // chunk silently while the item was still recorded as fully indexed.
+  const embedOnce = async (text: string) => {
+    const result = await embeddingPipeline.embed(text);
+    if (!result) throw new Error('the pipeline returned no embedding');
+    return result;
+  };
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
     try {
-      const result = await embeddingPipeline.embed(chunk.text);
-      if (result) embeddings.set(chunk.id, result);
+      embeddings.set(chunk.id, await embedOnce(chunk.text));
     } catch (embedException: any) {
       // Retry once before giving up on this chunk
       try {
         Zotero.debug(`[ZotSeek] Embedding failed for chunk ${chunk.id} ("${chunk.title}"), retrying: ${embedException?.message || embedException}`);
         await new Promise(resolve => setTimeout(resolve, 500));
-        const retryResult = await embeddingPipeline.embed(chunk.text);
-        if (retryResult) embeddings.set(chunk.id, retryResult);
+        embeddings.set(chunk.id, await embedOnce(chunk.text));
       } catch {
         failedChunks++;
         failedItems.add(chunk.title);
+        failedItemIds.add(itemIdFromChunkId(chunk.id));
         Zotero.debug(`[ZotSeek] Skipping chunk ${chunk.id} ("${chunk.title}") after retry failure: ${embedException?.message || embedException}`);
       }
     }
@@ -228,7 +243,7 @@ async function embedChunks(
       await new Promise(resolve => setTimeout(resolve, 0));
     }
   }
-  return { embeddings, failedChunks, failedItems };
+  return { embeddings, failedChunks, failedItems, failedItemIds, reused: 0 };
 }
 
 /**
@@ -293,11 +308,106 @@ async function embedChunksWithReuse(
   for (const [key, value] of reused) {
     result.embeddings.set(key, value);
   }
+  result.reused = reused.size;
   // A fully reused batch never enters embedChunks' loop, so onProgress — where
   // the callers put their pause and cancel checks — would never fire and Cancel
   // would do nothing for that batch. Report completion once, unconditionally.
   await onProgress(reused.size + toEmbed.length);
   return result;
+}
+
+interface BatchWrite {
+  embeddings: PaperEmbedding[];
+  /** `${libraryKey}|${itemKey}` of items written without an item_models row. */
+  skipItemModelsFor: Set<string>;
+  /** Already-indexed items with a failed chunk: nothing written, old chunks kept. */
+  keptOldItemIds: Set<number>;
+  /** Items written with their item_models row, i.e. now counted as indexed. */
+  recordedItemIds: number[];
+}
+
+/**
+ * Turn an embedded batch into the rows to write, applying the #53 rule from
+ * planBatchWrites: an item with a failed chunk is never recorded as indexed.
+ * Shared by the three write paths so the rule cannot drift between them.
+ *
+ * @param options.knownUnindexed The caller knows none of these items has an
+ *   item_models row for the active model (bulk indexing, model switch), so
+ *   the per-item lookup for failed items is skipped.
+ */
+async function buildBatchWrite(
+  store: IVectorStore,
+  extracted: ExtractedChunks[],
+  result: EmbedChunksResult,
+  logger: { warn(...args: any[]): void },
+  logTag: string,
+  options: { knownUnindexed?: boolean } = {},
+): Promise<BatchWrite> {
+  const libraryKeys = new Map<number, string>();
+  for (const e of extracted) {
+    const libraryKey = libraryKeyFromLocalID(e.libraryId);
+    if (libraryKey) {
+      libraryKeys.set(e.itemId, libraryKey);
+    } else {
+      logger.warn(`[${logTag}] Cannot resolve libraryKey for item ${e.itemId} (libraryId=${e.libraryId}); skipping`);
+    }
+  }
+
+  const alreadyIndexedIds = new Set<number>();
+  if (!options.knownUnindexed) {
+    for (const e of extracted) {
+      const libraryKey = libraryKeys.get(e.itemId);
+      if (!libraryKey || !result.failedItemIds.has(e.itemId)) continue;
+      if (await store.isIndexedByIdentity(libraryKey, e.itemKey)) alreadyIndexedIds.add(e.itemId);
+    }
+  }
+
+  const plan = planBatchWrites({
+    items: extracted.map(e => ({ itemId: e.itemId, chunkIds: e.chunks.map(c => `${e.itemId}_${c.index}`) })),
+    embedded: new Set(result.embeddings.keys()),
+    failedItemIds: result.failedItemIds,
+    alreadyIndexedIds,
+  });
+
+  const out: BatchWrite = { embeddings: [], skipItemModelsFor: new Set(), keptOldItemIds: plan.keptOldItemIds, recordedItemIds: [] };
+  for (const e of extracted) {
+    const libraryKey = libraryKeys.get(e.itemId);
+    if (!libraryKey || plan.keptOldItemIds.has(e.itemId)) continue;
+    if (plan.skipItemModelsFor.has(e.itemId)) {
+      out.skipItemModelsFor.add(`${libraryKey}|${e.itemKey}`);
+    } else {
+      out.recordedItemIds.push(e.itemId);
+    }
+    for (const chunk of e.chunks) {
+      const id = `${e.itemId}_${chunk.index}`;
+      const embedded = result.embeddings.get(id);
+      if (!embedded || !plan.writeChunkIds.has(id)) continue;
+      out.embeddings.push({
+        itemId: e.itemId,
+        chunkIndex: chunk.index,
+        libraryKey,
+        itemKey: e.itemKey,
+        libraryId: e.libraryId,
+        title: e.title,
+        abstract: e.abstract || undefined,
+        chunkText: chunk.text,
+        textSource: chunk.type,
+        embedding: embedded.embedding,
+        modelId: embedded.modelId,
+        indexedAt: new Date().toISOString(),
+        contentHash: e.contentHash,
+        pageNumber: chunk.pageNumber,
+        paragraphIndex: chunk.paragraphIndex,
+        noteKey: chunk.noteKey,
+        startChar: chunk.startChar,
+        endChar: chunk.endChar,
+        wasTruncated: e.wasTruncated,
+        pagesIndexed: e.pagesIndexed,
+        pagesTotal: e.pagesTotal,
+      });
+    }
+  }
+  return out;
 }
 
 /**
@@ -1935,7 +2045,7 @@ class ZotSeekPlugin {
         progressWindow.setHeadline(getString('indexing-batchEmbedding', { current: batchNumber, total: totalBatches }));
         this.logger.info(`Batch ${batchNumber}/${totalBatches}: Embedding ${batchChunks.length} chunks`);
 
-        const { embeddings: embeddingMap, failedChunks, failedItems } = await embedChunksWithReuse(
+        const embedded = await embedChunksWithReuse(
           this.vectorStore!,
           extractedBatch,
           batchChunks,
@@ -1959,16 +2069,15 @@ class ZotSeekPlugin {
           { knownUnindexed: !isNoteBackfill }
         );
 
-        if (failedChunks > 0) {
-          const itemList = Array.from(failedItems).join(', ');
-          this.logger.warn(`Batch ${batchNumber}: ${failedChunks} chunks failed embedding and were skipped in: ${itemList}`);
-          progressWindow.addLine(getString('indexing-chunksFailed', { count: failedChunks, items: itemList }));
+        if (embedded.failedChunks > 0) {
+          const itemList = Array.from(embedded.failedItems).join(', ');
+          this.logger.warn(`Batch ${batchNumber}: ${embedded.failedChunks} chunks failed embedding and were skipped in: ${itemList}; those items will be retried on the next run`);
+          progressWindow.addLine(getString('indexing-chunksFailed', { count: embedded.failedChunks, items: itemList }));
         }
 
         // === STEP 3: Save this batch (CHECKPOINT) ===
         progressWindow.setHeadline(getString('indexing-batchSaving', { current: batchNumber, total: totalBatches }));
 
-        const batchEmbeddings: PaperEmbedding[] = [];
         for (const extracted of extractedBatch) {
           if (extracted.wasTruncated) {
             totalItemsTruncated++;
@@ -1981,58 +2090,34 @@ class ZotSeekPlugin {
               `Increase Max Chunks per Paper or switch to Summary mode to capture full content.`
             );
           }
-
-          for (const chunk of extracted.chunks) {
-            const embeddingKey = `${extracted.itemId}_${chunk.index}`;
-            const embeddingResult = embeddingMap.get(embeddingKey);
-
-            if (embeddingResult) {
-              const libraryKey = libraryKeyFromLocalID(extracted.libraryId);
-              if (!libraryKey) {
-                this.logger.warn(`[bulk-index] Cannot resolve libraryKey for item ${extracted.itemId} (libraryId=${extracted.libraryId}); skipping chunk`);
-                continue;
-              }
-              batchEmbeddings.push({
-                itemId: extracted.itemId,
-                chunkIndex: chunk.index,
-                libraryKey,
-                itemKey: extracted.itemKey,
-                libraryId: extracted.libraryId,
-                title: extracted.title,
-                abstract: extracted.abstract || undefined,
-                chunkText: chunk.text,
-                textSource: chunk.type,
-                embedding: embeddingResult.embedding,
-                modelId: embeddingResult.modelId,
-                indexedAt: new Date().toISOString(),
-                contentHash: extracted.contentHash,
-                pageNumber: chunk.pageNumber,
-                paragraphIndex: chunk.paragraphIndex,
-                noteKey: chunk.noteKey,
-                startChar: chunk.startChar,
-                endChar: chunk.endChar,
-                wasTruncated: extracted.wasTruncated,
-                pagesIndexed: extracted.pagesIndexed,
-                pagesTotal: extracted.pagesTotal,
-              });
-            }
-          }
         }
+
+        // #53: items with a failed chunk are not recorded as indexed; an item
+        // that was already indexed keeps its old chunks (notes backfill only,
+        // since plain bulk indexing only takes unindexed items).
+        const batchWrite = await buildBatchWrite(
+          this.vectorStore!, extractedBatch, embedded, this.logger, 'bulk-index',
+          { knownUnindexed: !isNoteBackfill }
+        );
+        const batchEmbeddings = batchWrite.embeddings;
 
         // Save this batch to database. replaceItems makes the delete of any
         // pre-existing chunks for the active model part of the same
         // transaction as the write, so an interruption can never leave an
         // item with its old chunks gone and no new ones.
-        await this.vectorStore!.putBatch(batchEmbeddings, { replaceItems: true });
+        await this.vectorStore!.putBatch(batchEmbeddings, {
+          replaceItems: true,
+          skipItemModelsFor: batchWrite.skipItemModelsFor,
+        });
 
         // Refresh the index-status column for the items we just touched
         itemTreeIndexColumn.invalidate(extractedBatch.map(e => e.itemId));
 
-        totalItemsIndexed += extractedBatch.length;
+        totalItemsIndexed += batchWrite.recordedItemIds.length;
         totalChunksIndexed += batchEmbeddings.length;
 
-        this.logger.info(`Checkpoint ${batchNumber}/${totalBatches}: Saved ${batchEmbeddings.length} chunks from ${extractedBatch.length} items`);
-        progressWindow.addCheckpointLine(getString('indexing-checkpoint', { current: batchNumber, total: totalBatches, items: extractedBatch.length, chunks: batchEmbeddings.length }));
+        this.logger.info(`Checkpoint ${batchNumber}/${totalBatches}: Saved ${batchEmbeddings.length} chunks from ${extractedBatch.length} items (${batchWrite.recordedItemIds.length} recorded as indexed)`);
+        progressWindow.addCheckpointLine(getString('indexing-checkpoint', { current: batchNumber, total: totalBatches, items: batchWrite.recordedItemIds.length, chunks: batchEmbeddings.length }));
       }
 
       // Store the indexing mode in metadata so we know what mode was used to build the index
@@ -2235,7 +2320,7 @@ class ZotSeekPlugin {
       }
 
       // Generate embeddings with progress updates
-      const { embeddings: embeddingMap, failedChunks, failedItems } = await embedChunksWithReuse(
+      const embedded = await embedChunksWithReuse(
         this.vectorStore!,
         extractedItems,
         textsForEmbedding,
@@ -2246,9 +2331,7 @@ class ZotSeekPlugin {
 
       // Store embeddings with chunk metadata
       itemRow.setText(getString('indexing-saving'));
-      const paperEmbeddings: PaperEmbedding[] = [];
       let autoTruncatedCount = 0;
-
       for (const extracted of extractedItems) {
         if (extracted.wasTruncated) {
           autoTruncatedCount++;
@@ -2260,42 +2343,16 @@ class ZotSeekPlugin {
             `Increase Max Chunks per Paper to capture full content.`
           );
         }
-
-        const libraryKey = libraryKeyFromLocalID(extracted.libraryId);
-        if (!libraryKey) {
-          this.logger.warn(`[auto-index] Cannot resolve libraryKey for item ${extracted.itemId} (libraryId=${extracted.libraryId}); skipping`);
-          continue;
-        }
-        for (const chunk of extracted.chunks) {
-          const embeddingKey = `${extracted.itemId}_${chunk.index}`;
-          const embeddingData = embeddingMap.get(embeddingKey);
-          if (!embeddingData) continue;
-
-          paperEmbeddings.push({
-            itemId: extracted.itemId,
-            chunkIndex: chunk.index,
-            libraryKey,
-            itemKey: extracted.itemKey,
-            libraryId: extracted.libraryId,
-            title: extracted.title,
-            abstract: extracted.abstract || undefined,
-            chunkText: chunk.text,
-            textSource: chunk.type,
-            embedding: embeddingData.embedding,
-            modelId: embeddingData.modelId,
-            indexedAt: new Date().toISOString(),
-            contentHash: extracted.contentHash,
-            pageNumber: chunk.pageNumber,
-            paragraphIndex: chunk.paragraphIndex,
-            noteKey: chunk.noteKey,
-            startChar: chunk.startChar,
-            endChar: chunk.endChar,
-            wasTruncated: extracted.wasTruncated,
-            pagesIndexed: extracted.pagesIndexed,
-            pagesTotal: extracted.pagesTotal,
-          });
-        }
       }
+
+      // #53: an item with a failed chunk is not recorded as indexed. An item
+      // that was already indexed keeps its old chunks and row, so an edit that
+      // hits an embedding failure never leaves it worse than before.
+      const batchWrite = await buildBatchWrite(
+        this.vectorStore!, extractedItems, embedded, this.logger, 'auto-index'
+      );
+      const paperEmbeddings = batchWrite.embeddings;
+      const failedChunks = embedded.failedChunks;
 
       // Store in vector store
       // replaceItems: this is a re-index path once note edits trigger
@@ -2304,16 +2361,19 @@ class ZotSeekPlugin {
       // transaction, means an interruption mid-run cannot leave an item with
       // its old chunks deleted and no new ones written. An item that produced
       // no embeddings at all is not in this batch, so it is never deleted.
-      await this.vectorStore!.putBatch(paperEmbeddings, { replaceItems: true });
+      await this.vectorStore!.putBatch(paperEmbeddings, {
+        replaceItems: true,
+        skipItemModelsFor: batchWrite.skipItemModelsFor,
+      });
 
       // Refresh column status for the items we just indexed
       itemTreeIndexColumn.invalidate(extractedItems.map(e => e.itemId));
 
       if (failedChunks > 0) {
-        const itemList = Array.from(failedItems).join(', ');
-        this.logger.warn(`Auto-index: ${failedChunks} chunks failed in: ${itemList}`);
+        const itemList = Array.from(embedded.failedItems).join(', ');
+        this.logger.warn(`Auto-index: ${failedChunks} chunks failed in: ${itemList}; those items will be retried on the next run`);
       }
-      this.logger.info(`Auto-indexed ${extractedItems.length} items (${paperEmbeddings.length} chunks, ${failedChunks} failed)`);
+      this.logger.info(`Auto-indexed ${batchWrite.recordedItemIds.length} of ${extractedItems.length} items (${paperEmbeddings.length} chunks, ${failedChunks} failed, ${batchWrite.keptOldItemIds.size} kept their previous chunks)`);
 
       // Show success - use try-catch for setIcon as it may not exist in all Zotero versions
       try { itemRow.setIcon('chrome://zotero/skin/tick.png'); } catch { /* ignore */ }
@@ -2622,60 +2682,32 @@ class ZotSeekPlugin {
         itemRow.setText(`Embedding batch ${batchNumber}/${totalBatches} (${batchChunks.length} chunks)...`);
         this.logger.info(`reindexForActiveModel: batch ${batchNumber}/${totalBatches}: embedding ${batchChunks.length} chunks`);
 
-        const { embeddings: embeddingMap, failedChunks, failedItems } = await embedChunks(
+        const embedded = await embedChunks(
           batchChunks,
           () => { /* no per-chunk progress text in this path, matches prior behavior */ }
         );
 
-        if (failedChunks > 0) {
-          totalFailedChunks += failedChunks;
-          this.logger.warn(`reindexForActiveModel: batch ${batchNumber}: ${failedChunks} chunks failed in: ${Array.from(failedItems).join(', ')}`);
+        if (embedded.failedChunks > 0) {
+          totalFailedChunks += embedded.failedChunks;
+          this.logger.warn(`reindexForActiveModel: batch ${batchNumber}: ${embedded.failedChunks} chunks failed in: ${Array.from(embedded.failedItems).join(', ')}; those items will be retried on the next run`);
         }
 
-        // STEP 3: Save this batch (CHECKPOINT) — no deleteItemChunks: items have
-        // no active-model chunks yet; putBatch adds alongside other models' chunks.
+        // STEP 3: Save this batch (CHECKPOINT). These items have no item_models
+        // row for the active model, but since #53 one can still hold chunks
+        // from an earlier attempt where a chunk failed: replaceItems drops
+        // those (for this model only) so no stale chunk row survives the retry.
         itemRow.setText(`Saving batch ${batchNumber}/${totalBatches}...`);
-        const batchEmbeddings: PaperEmbedding[] = [];
-        for (const extracted of extractedBatch) {
-          const libKey = libraryKeyFromLocalID(extracted.libraryId);
-          if (!libKey) {
-            this.logger.warn(`[reindex] Cannot resolve libraryKey for item ${extracted.itemId} (libraryId=${extracted.libraryId}); skipping`);
-            continue;
-          }
-          for (const chunk of extracted.chunks) {
-            const embeddingKey = `${extracted.itemId}_${chunk.index}`;
-            const embeddingData = embeddingMap.get(embeddingKey);
-            if (!embeddingData) continue;
-            batchEmbeddings.push({
-              itemId: extracted.itemId,
-              chunkIndex: chunk.index,
-              libraryKey: libKey,
-              itemKey: extracted.itemKey,
-              libraryId: extracted.libraryId,
-              title: extracted.title,
-              abstract: extracted.abstract || undefined,
-              chunkText: chunk.text,
-              textSource: chunk.type,
-              embedding: embeddingData.embedding,
-              modelId: embeddingData.modelId,
-              indexedAt: new Date().toISOString(),
-              contentHash: extracted.contentHash,
-              pageNumber: chunk.pageNumber,
-              paragraphIndex: chunk.paragraphIndex,
-              noteKey: chunk.noteKey,
-              startChar: chunk.startChar,
-              endChar: chunk.endChar,
-              wasTruncated: extracted.wasTruncated,
-              pagesIndexed: extracted.pagesIndexed,
-              pagesTotal: extracted.pagesTotal,
-            });
-          }
-        }
-
-        await this.vectorStore!.putBatch(batchEmbeddings);
+        const batchWrite = await buildBatchWrite(
+          this.vectorStore!, extractedBatch, embedded, this.logger, 'reindex', { knownUnindexed: true }
+        );
+        const batchEmbeddings = batchWrite.embeddings;
+        await this.vectorStore!.putBatch(batchEmbeddings, {
+          replaceItems: true,
+          skipItemModelsFor: batchWrite.skipItemModelsFor,
+        });
         itemTreeIndexColumn.invalidate(extractedBatch.map(e => e.itemId));
 
-        totalItemsIndexed += extractedBatch.length;
+        totalItemsIndexed += batchWrite.recordedItemIds.length;
         totalChunksIndexed += batchEmbeddings.length;
         this.logger.info(`reindexForActiveModel: checkpoint ${batchNumber}/${totalBatches}: saved ${batchEmbeddings.length} chunks from ${extractedBatch.length} items`);
       }
