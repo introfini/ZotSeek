@@ -79,6 +79,12 @@ selfTest.register('task-53-store', async () => {
       const list = await vectorStoreSQLite.listIndexedIdentities(modelId);
       assertEq(list.length, direct, 'listIndexedIdentities length');
       assertTrue(list.every((x) => !!x.libraryKey && !!x.itemKey), 'every identity has both keys');
+      const withDocs = Number(await Zotero.DB.valueQueryAsync(
+        `SELECT COUNT(*) FROM ${DB}.item_models im JOIN ${DB}.items i ON i.item_pk = im.item_pk
+          WHERE im.model_id = ? AND i.library_key != 'orphan'
+            AND EXISTS (SELECT 1 FROM ${DB}.chunks c WHERE c.item_pk = im.item_pk AND c.model_id = im.model_id
+                        AND c.text_source IN ('content', 'methods', 'findings', 'fulltext'))`, [modelId]));
+      assertEq(await vectorStoreSQLite.countIndexedItemsWithDocumentText(modelId), withDocs, 'countIndexedItemsWithDocumentText');
     }),
   ];
 

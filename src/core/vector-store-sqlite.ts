@@ -2215,6 +2215,24 @@ export class VectorStoreSQLite {
     return (libraryKeys as string[]).map((lk: string, i: number) => ({ libraryKey: lk, itemKey: (itemKeys as string[])[i] }));
   }
 
+  /**
+   * How many items indexed under the model hold document text (content,
+   * methods, findings or fulltext chunks): the Full Document items, which are
+   * the costly part of a repair pass.
+   */
+  async countIndexedItemsWithDocumentText(modelId: string): Promise<number> {
+    await this.ensureInit();
+    const n = await Zotero.DB.valueQueryAsync(
+      `SELECT COUNT(DISTINCT c.item_pk) FROM ${DB_NAME}.chunks c
+         JOIN ${DB_NAME}.item_models im ON im.item_pk = c.item_pk AND im.model_id = c.model_id
+         JOIN ${DB_NAME}.items i ON i.item_pk = c.item_pk
+        WHERE c.model_id = ? AND i.library_key != 'orphan'
+          AND c.text_source IN ('content', 'methods', 'findings', 'fulltext')`,
+      [modelId]
+    );
+    return Number(n) || 0;
+  }
+
   /** How many items have an item_models row for the model. */
   async countIndexedItems(modelId: string): Promise<number> {
     await this.ensureInit();

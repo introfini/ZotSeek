@@ -316,7 +316,10 @@ zotseek-repair-confirmMsg = ZotSeek 将重新读取当前模型下已索引的 {
 
     每个条目保留其原来的索引模式，仅在已有笔记时保留笔记。未变化的条目不会被改动，未变化的段落也不会重新嵌入。
 
-    大约需要 { $minutes } 分钟，可以暂停或取消。继续？
+    大约需要 { $hours ->
+        [0] { $minutes } 分钟
+       *[other] { $hours } 小时
+    }，在较慢的电脑上会更久。它在后台运行：您可以继续工作、暂停或取消，也可以退出 Zotero 并在下次启动时继续。继续？
 zotseek-repair-none = 当前嵌入模型下尚无已索引的条目，无需检查。
 zotseek-repair-starting = 正在准备检查...
 zotseek-repair-checking = 正在检查第 { $current } / { $total } 个条目
@@ -332,7 +335,10 @@ zotseek-repair-failed = 索引检查失败：{ $error }
 zotseek-repair-offer-title = ZotSeek - 检查您的索引
 zotseek-repair-offer-message = 此版本的 ZotSeek 可以修复早期版本在索引中留下的缺口：嵌入失败后从未重试的段落、打开父条目而非笔记本身的笔记结果，以及上一版本跳过的正文（同时保留了参考文献列表）。
 
-    它会重新读取当前模型下已索引的 { $count } 个条目，只重写需要修复的条目。大约需要 { $minutes } 分钟，可以暂停或取消。
+    它会重新读取当前模型下已索引的 { $count } 个条目，只重写需要修复的条目。大约需要 { $hours ->
+        [0] { $minutes } 分钟
+       *[other] { $hours } 小时
+    }，在较慢的电脑上会更久。它在后台运行：您可以继续工作、暂停或取消，也可以退出 Zotero 并在下次启动时继续。
 
     您也可以稍后从 ZotSeek 菜单运行：检查并修复索引。
 zotseek-repair-offer-checkNow = 立即检查

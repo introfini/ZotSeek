@@ -38,7 +38,7 @@ import {
   itemIdFromChunkId, planBatchWrites, DOCUMENT_TEXT_SOURCES, canRunRepair, inferIndexedMode,
   shouldIncludeNotes, repairReasons, keepExistingOnEmptyFullExtraction, emptyRepairSummary,
   RepairSummary, parseVersionMap, recordRepairOutcome, estimateRepairMinutes,
-  decideRepairOffer, REPAIR_VERSION,
+  decideRepairOffer, REPAIR_VERSION, repairDurationArgs,
 } from './core/index-integrity';
 import { getChunkOptionsFromPrefs } from './utils/chunker';
 import { splitReusable, ReuseCandidate, StoredEmbeddings } from './core/embedding-reuse';
@@ -729,6 +729,16 @@ function confirmRepairOffer(title: string, message: string): boolean {
   return button === 0;
 }
 
+/** Estimated duration of a repair of the model, as dialog arguments. */
+async function repairEstimateArgs(
+  store: Pick<IVectorStore, 'countIndexedItemsWithDocumentText'>,
+  modelId: string,
+  indexedCount: number,
+): Promise<{ minutes: number; hours: number }> {
+  const fullText = await store.countIndexedItemsWithDocumentText(modelId);
+  return repairDurationArgs(estimateRepairMinutes({ fullText, other: Math.max(0, indexedCount - fullText) }));
+}
+
 /**
  * Offer the repair once per model after updating (delivery C in the spec).
  *
@@ -744,7 +754,7 @@ function confirmRepairOffer(title: string, message: string): boolean {
  */
 async function maybeOfferRepair(
   plugin: { isIndexing(): boolean; runRepair(): Promise<void> },
-  store: Pick<IVectorStore, 'countIndexedItems'>,
+  store: Pick<IVectorStore, 'countIndexedItems' | 'countIndexedItemsWithDocumentText'>,
   confirm: (title: string, message: string) => boolean = confirmRepairOffer,
 ): Promise<'offered' | 'marked-done' | 'nothing'> {
   const modelId = getActiveModelId();
@@ -762,7 +772,7 @@ async function maybeOfferRepair(
   Zotero.Prefs.set(REPAIR_OFFERED_PREF, JSON.stringify({ ...offered, [modelId]: REPAIR_VERSION }), true);
   const checkNow = confirm(
     getString('repair-offer-title'),
-    getString('repair-offer-message', { count: indexedCount, minutes: estimateRepairMinutes(indexedCount) })
+    getString('repair-offer-message', { count: indexedCount, ...(await repairEstimateArgs(store, modelId, indexedCount)) })
   );
   if (checkNow) await plugin.runRepair();
   return 'offered';
@@ -2112,7 +2122,7 @@ class ZotSeekPlugin {
     const confirmed = Services.prompt.confirm(
       Z.getMainWindow(),
       getString('repair-title'),
-      getString('repair-confirmMsg', { count, minutes: estimateRepairMinutes(count) })
+      getString('repair-confirmMsg', { count, ...(await repairEstimateArgs(this.vectorStore, modelId, count)) })
     );
     if (!confirmed) return;
     await this.runRepairWithProgress(modelId);

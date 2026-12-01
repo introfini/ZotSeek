@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   REPAIR_VERSION, itemIdFromChunkId, planBatchWrites, inferIndexedMode, shouldIncludeNotes,
   repairReasons, keepExistingOnEmptyFullExtraction, canRunRepair, parseVersionMap,
-  decideRepairOffer, recordRepairOutcome, emptyRepairSummary, estimateRepairMinutes,
+  decideRepairOffer, recordRepairOutcome, emptyRepairSummary, estimateRepairMinutes, repairDurationArgs,
 } from '../src/core/index-integrity';
 
 const profile = (o: Partial<{ contentHash: string | null; chunkCount: number; sourceCounts: Record<string, number>; nullNoteKeyCount: number }> = {}) =>
@@ -95,6 +95,20 @@ test('emptyRepairSummary starts at zero for every reason', () => {
 });
 
 describe('estimateRepairMinutes', () => {
-  test('never below one minute', () => assert.equal(estimateRepairMinutes(1), 1));
-  test('half a second per item, rounded up', () => assert.equal(estimateRepairMinutes(2601), 22));
+  test('never below one minute', () => assert.equal(estimateRepairMinutes({ fullText: 0, other: 1 }), 1));
+  test('Full Document items cost far more than abstract-only ones', () => {
+    const full = estimateRepairMinutes({ fullText: 1000, other: 0 });
+    const abstractOnly = estimateRepairMinutes({ fullText: 0, other: 1000 });
+    assert.ok(full >= 10 * abstractOnly, `${full} vs ${abstractOnly}`);
+  });
+  test('the measured library: 2,041 Full Document and 560 abstract-only items took 104 min', () => {
+    // Full repair run of 2026-12-01: 2,601 items in 6,222 s.
+    const m = estimateRepairMinutes({ fullText: 2041, other: 560 });
+    assert.ok(m >= 94 && m <= 114, `got ${m} min, measured 104`);
+  });
+});
+
+describe('repairDurationArgs', () => {
+  test('minutes below an hour and a half', () => assert.deepEqual(repairDurationArgs(45), { minutes: 45, hours: 0 }));
+  test('whole hours from an hour and a half', () => assert.deepEqual(repairDurationArgs(200), { minutes: 200, hours: 3 }));
 });

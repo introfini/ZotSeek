@@ -171,15 +171,31 @@ export function decideRepairOffer(s: {
 }
 
 /**
- * Seconds per item for the repair estimate. Measured on 2026-12-01: about
- * 0.3 s to re-extract a PDF of up to 40 pages; longer PDFs, notes and the
- * occasional re-embedding take more, so the estimate rounds that up.
+ * Seconds per item for the repair estimate, by how the item was indexed.
+ *
+ * Full Document: the full repair of a 2,601-item library upgrading from 1.22.8
+ * (2,041 Full Document items) took 6,222 s on 2026-12-01, about 3 s per Full
+ * Document item, on a 14-thread Apple Silicon Mac. Re-extracting a PDF is the
+ * smaller part (about 0.3 s for one of up to 40 pages); the rest is
+ * re-embedding and writing. The #68 chunker keeps or drops paragraphs the old
+ * one did not, which moves the boundaries of the chunks after them, and a
+ * chunk whose text moved is new text to the reuse lookup (23,305 of the
+ * 148,060 passages rewritten were embedded again).
+ * Abstract-only: no PDF and no #68 change, so little more than a lookup.
  */
-export const REPAIR_SECONDS_PER_ITEM = 0.5;
+export const REPAIR_SECONDS_PER_FULL_TEXT_ITEM = 3;
+export const REPAIR_SECONDS_PER_OTHER_ITEM = 0.2;
 
 /** Whole minutes, never below one, for the confirm and offer dialogs. */
-export function estimateRepairMinutes(itemCount: number): number {
-  return Math.max(1, Math.ceil((itemCount * REPAIR_SECONDS_PER_ITEM) / 60));
+export function estimateRepairMinutes(counts: { fullText: number; other: number }): number {
+  const seconds = counts.fullText * REPAIR_SECONDS_PER_FULL_TEXT_ITEM
+    + counts.other * REPAIR_SECONDS_PER_OTHER_ITEM;
+  return Math.max(1, Math.ceil(seconds / 60));
+}
+
+/** Dialog arguments: minutes, plus whole hours from 90 minutes on (0 below). */
+export function repairDurationArgs(minutes: number): { minutes: number; hours: number } {
+  return { minutes, hours: minutes >= 90 ? Math.round(minutes / 60) : 0 };
 }
 
 /** A completed pass records the model as done; a cancelled one does not. */
