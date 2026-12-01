@@ -136,7 +136,7 @@ For each paper:
   1. Extract title + abstract (Abstract mode)
      — OR —
      Extract PDF text page-by-page with exact page numbers (Full Document mode)
-  2. Split into paragraphs, filter out References/Bibliography
+  2. Split into paragraphs, skip reference-list entries
   3. Send to local AI model (nomic-embed-text-v1.5)
   4. Model outputs 768 numbers per chunk (the "embedding")
   5. Save embeddings + location metadata to local database (zotseek.sqlite)
@@ -296,9 +296,9 @@ When searching, if *any* chunk matches your query, the paper ranks highly (MaxSi
 ### References Filtering
 
 The chunker automatically detects and excludes bibliography sections:
-- Detects headers: "References", "Bibliography", "Works Cited", "Literature Cited"
-- Recognizes citation patterns: `[1]`, `Smith, J. (2021).`, DOI links
-- Stops indexing once references section is detected
+- Detects headers in English, French, Portuguese, Spanish and German ("References", "Bibliography", "Works Cited", "Références", "Referências", "Bibliografía", "Literaturverzeichnis" and similar)
+- After the header, only reference entries are skipped: appendices, author notes and later chapters are still indexed
+- Before it, body text is never skipped for containing a citation, a DOI or a numbered list; only numbered entries of a reference list printed without a header are
 
 This keeps your search results focused on the actual content of papers.
 

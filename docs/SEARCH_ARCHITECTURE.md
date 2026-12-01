@@ -876,42 +876,44 @@ The search still works perfectly with `content` chunks - you just won't know whi
 
 ### References Filtering
 
-The chunker automatically detects and excludes bibliography sections to keep search results focused on actual content:
+Full Document mode keeps reference lists out of the index without cutting the document at them (`src/utils/references.ts`, issue #68).
+
+**Why the header is found on raw lines.** Zotero's PDFWorker returns each page with one paragraph per line, separated by a single newline, never a blank line. `extractParagraphsFromPage` therefore merges every line that does not end a sentence into the next one, which glues a short "References" line to the back matter before it ("Conflicts of Interest: none declared References Smith J…") and to the first entries after it. Measured on 30 real PDFs, a header test on the merged paragraph matched in 0 of the 24 papers that have a references line. The header is detected on the page's raw lines instead, and located again inside the merged paragraph by the raw line that precedes it.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│                    REFERENCES FILTERING                              │
+│                    REFERENCES REGION                                 │
 ├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  PDF TEXT PROCESSING:                                                │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ Page 1: Abstract...                    ✓ INDEXED            │   │
-│  │ Page 2: Introduction...                ✓ INDEXED            │   │
-│  │ Page 3: Methods...                     ✓ INDEXED            │   │
-│  │ Page 4: Results...                     ✓ INDEXED            │   │
-│  │ Page 5: Discussion...                  ✓ INDEXED            │   │
-│  │ Page 6: Conclusion...                  ✓ INDEXED            │   │
-│  │ Page 7: References                     ✗ HEADER DETECTED    │   │
-│  │         [1] Smith, J. (2021)...        ✗ SKIPPED            │   │
-│  │         [2] Jones, A. (2020)...        ✗ SKIPPED            │   │
-│  │ Page 8: More references...             ✗ SKIPPED            │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│                                                                      │
-│  DETECTION PATTERNS:                                                 │
-│  ├── Headers: "References", "Bibliography", "Works Cited",          │
-│  │            "Literature Cited", "Citations"                        │
-│  │                                                                   │
-│  └── Citation entries (fallback if header missed):                  │
-│      ├── [1], [2], [3]...         (numbered style)                  │
-│      ├── 1. Author...              (numbered list)                  │
-│      ├── Smith, J. A. (2021).     (APA style)                       │
-│      ├── doi: 10.1234/...         (DOI pattern)                     │
-│      └── pp. 123-456, Vol. 12     (publication details)             │
-│                                                                      │
+│  Page 1-6: Abstract ... Conclusion             ✓ INDEXED             │
+│            (rule outside the region: only numbered entries with      │
+│             an author and a year are skipped)                        │
+│  Page 7:   Discussion paragraph                ✓ INDEXED             │
+│            "Conflicts of Interest: none"       split off, kept       │
+│            References                          ← region starts here  │
+│            Smith J, Jones A (2021) ...         ✗ SKIPPED             │
+│  Page 8:   More entries                        ✗ SKIPPED             │
+│  Page 9:   Appendix A. Interview protocol...   ✓ INDEXED             │
+│            (rule inside the region: only reference blocks are        │
+│             skipped, everything else stays)                          │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-Once a references header is detected, all remaining pages are skipped. Individual citation entries are also detected as a fallback in case the header was missed.
+- **Headers**: References, Reference, References and Notes, Bibliography, Works Cited, Literature Cited, Références, Bibliographie, Referências, Bibliografia, Referencias, Bibliografía, Literatur, Literaturverzeichnis; optionally numbered ("7. References") or followed by a colon.
+- **No cutoff**: from the header on, the rest of the document is the references region, but every page is still read. Appendices, author notes and later chapters (books with references per chapter) are indexed.
+- **Inside the region** a paragraph is skipped when it starts with an author entry and has a year in its first 300 characters, or when it is dense with reference signals: at least 2, and at least one per 60 characters. Signals are years, `volume:pages`, DOIs and author names in the three orders styles use ("Smith, J. A.", "Hotez PJ,", "S. E. Shladover"). A paragraph with a single citation stays, so prose after a contents line that happens to read "References" survives.
+- **Outside the region** only a numbered entry ("[12] Smith, J.", "3. Hotez PJ,") with a year in its first 300 characters is skipped. That catches reference lists printed without a header while leaving numbered lists and sentences such as "Smith, J. A. (2021) showed…" in the index.
+- **Segmentation is untouched**: only the paragraph holding the header is split; every other paragraph keeps its exact text. The content hash (computed from chunk text) and [embedding reuse](#embedding-reuse-on-re-index) depend on that, so re-extracting an item re-embeds only the text the filter now keeps or drops.
+
+Measured against the previous filter on 100 random PDFs that were not used for tuning:
+
+| | Before | After |
+|---|---|---|
+| Body text skipped (pages 2 up to the references) | 5.5% | 0.3% |
+| Text after the header indexed, articles (includes appendices and bios) | 39.6% | 25.5% |
+| Pages after the references with prose and no chunk | 12 | 0 |
+| Papers at the 100-chunk cap | 33 | 29 |
+
+Before this, a references header was only recognised when it happened to stand alone (blank-line text or a header that ended its page), and then every later page was skipped; citation patterns such as `(2021).`, `Vol. 12` or `doi:` ran on every paragraph and dropped whole merged paragraphs of body text for a single hit.
 
 ### Performance-Optimized Chunking
 
