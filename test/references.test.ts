@@ -1,0 +1,127 @@
+/**
+ * References-section detection for the page-aware chunker (issue #68).
+ *
+ * Zotero's PDFWorker returns one paragraph per line, separated by a single
+ * newline, so the "References" header is a line of its own in the raw page
+ * text but gets merged into its neighbours by extractParagraphsFromPage. These
+ * tests pin the pieces that find the header on the raw lines, locate it again
+ * inside the merged paragraph, and decide which paragraphs are reference
+ * entries inside and outside the references region.
+ */
+
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  isReferencesHeaderLine, findReferencesHeader, splitAtReferencesHeader,
+  startsWithNumberedEntry, isReferenceBlock,
+} from '../src/utils/references';
+
+describe('isReferencesHeaderLine', () => {
+  for (const h of ['References', 'REFERENCES', 'Reference', 'References and Notes', 'Bibliography',
+    'Works Cited', 'Literature Cited', '7. References', '7 References', 'References:',
+    'Références', 'RÉFÉRENCES', 'Bibliographie', 'Referências', 'Bibliografia',
+    'Referencias', 'Bibliografía', 'Literatur', 'Literaturverzeichnis']) {
+    test(`matches "${h}"`, () => assert.equal(isReferencesHeaderLine(h), true));
+  }
+  for (const l of ['References to prior work are rare.', 'See the references below',
+    'Citation: Smith J (2020)', 'Reference manager', '']) {
+    test(`rejects "${l}"`, () => assert.equal(isReferencesHeaderLine(l), false));
+  }
+});
+
+describe('findReferencesHeader', () => {
+  test('returns the trimmed header line and the raw line before it', () => {
+    const text = 'Body text that ends.\nConflicts of Interest: none declared\n  References  \nAdvani S (2020) Title. J 1:2–3';
+    assert.deepEqual(findReferencesHeader(text), { line: 'References', previousLine: 'Conflicts of Interest: none declared' });
+  });
+
+  test('previousLine is null when the header is the first line', () => {
+    assert.deepEqual(findReferencesHeader('References\nAdvani S (2020)'), { line: 'References', previousLine: null });
+  });
+
+  test('handles \\r\\n line endings', () => {
+    assert.equal(findReferencesHeader('Body.\r\nReferences\r\nAdvani S (2020)')?.line, 'References');
+  });
+
+  test('returns null without a header line', () => {
+    assert.equal(findReferencesHeader('Body text.\nMore body text.'), null);
+  });
+});
+
+describe('splitAtReferencesHeader', () => {
+  const h = (line: string, previousLine: string | null) => ({ line, previousLine });
+
+  test('a header alone is removed and the region starts after it', () => {
+    assert.deepEqual(
+      splitAtReferencesHeader(['Body paragraph one.', 'References', 'Smith J (2020) T.'], h('References', 'Body paragraph one.')),
+      { paragraphs: ['Body paragraph one.', 'Smith J (2020) T.'], regionStart: 1 });
+  });
+
+  test('a header that starts a merged paragraph', () => {
+    assert.deepEqual(
+      splitAtReferencesHeader(['Body.', 'References Advani S (2020) T.'], h('References', 'Body.')),
+      { paragraphs: ['Body.', 'Advani S (2020) T.'], regionStart: 1 });
+  });
+
+  test('a header in the middle of a merged paragraph splits it, other paragraphs untouched', () => {
+    assert.deepEqual(
+      splitAtReferencesHeader(['Body.', 'Conflicts of Interest: none declared References 1. Luo, X.S. (2020) T.'],
+        h('References', 'Conflicts of Interest: none declared')),
+      { paragraphs: ['Body.', 'Conflicts of Interest: none declared', '1. Luo, X.S. (2020) T.'], regionStart: 2 });
+  });
+
+  test('matches the header case-sensitively at word boundaries', () => {
+    assert.deepEqual(
+      splitAtReferencesHeader(['See the references chapter.', 'REFERENCES Smith J (2020) T.'], h('REFERENCES', 'See the references chapter.')),
+      { paragraphs: ['See the references chapter.', 'Smith J (2020) T.'], regionStart: 1 });
+  });
+
+  test('splits at the occurrence that follows the previous raw line', () => {
+    const p = 'Body ends. References were checked twice by two raters Data availability: on request References Advani S (2020) T.';
+    assert.deepEqual(
+      splitAtReferencesHeader([p], h('References', 'Data availability: on request')),
+      { paragraphs: ['Body ends. References were checked twice by two raters Data availability: on request', 'Advani S (2020) T.'], regionStart: 1 });
+  });
+
+  test('header not found: paragraphs unchanged, region starts after the page', () => {
+    assert.deepEqual(splitAtReferencesHeader(['a', 'b'], h('References', null)), { paragraphs: ['a', 'b'], regionStart: 2 });
+  });
+});
+
+describe('startsWithNumberedEntry (outside the references region)', () => {
+  for (const e of [
+    '1. Luo, X.S.; Yu, S.; Zhu, Y. Title of the work. J. Name 2020, 12, 1–10.',
+    '[12] Smith, J. A. Title of the work. Journal 2019.',
+    '3. Hotez PJ, Kamath A. Neglected tropical diseases. PLoS Negl Trop Dis. 2009;3(8):e412.',
+    '22. Jiang, M. et al. Investigating data contamination. In Proc. 2024 Conf.',
+  ]) {
+    test(`entry: ${e.slice(0, 30)}`, () => assert.equal(startsWithNumberedEntry(e), true));
+  }
+  for (const b of [
+    '1. For PRISMA to work well, it should build on a protocol that describes the rationale (Moher 2015).',
+    '6. Significant publication bias is likely, with only positive results being published (2019).',
+    '2. Methods We recruited 40 participants in 2019.',
+    'Smith, J. A. (2021) showed that retrieval improves recall in long documents.',
+    // Entry shape but no year in the first 300 characters.
+    '1. Asai A, Min S. Retrieval-based language models.',
+  ]) {
+    test(`body: ${b.slice(0, 30)}`, () => assert.equal(startsWithNumberedEntry(b), false));
+  }
+});
+
+describe('isReferenceBlock (inside the references region)', () => {
+  test('a merged block of author-year entries', () => assert.equal(isReferenceBlock(
+    'Roberts NA, Beer JS, Werner KH (2004) The impact of orbital prefrontal cortex damage on emotional activation. Cogn Affect Behav Neurosci 4:307–316 Rudy JW, Biedenkapp JC (2005) Prefrontal cortex and memory. Learn Mem 12:445–446'), true));
+
+  test('a continuation fragment without an entry head', () => assert.equal(isReferenceBlock(
+    'Neurosci Biobehav Rev 25:675–685 Rudy JW, Biedenkapp JC (2005) Prefrontal cortex and memory. Learn Mem 12:445–446'), true));
+
+  test('a single APA entry', () => assert.equal(isReferenceBlock(
+    'Altmann, E. M., & Gray, W. D. (2008). An integrated model of cognitive control in task switching. Psychological Review, 115(3), 602–639. https://doi.org/10.1037/0033-295X.115.3.602'), true));
+
+  test('appendix prose', () => assert.equal(isReferenceBlock(
+    'Appendix A. Interview protocol. Participants were asked to describe how they search their libraries, which tools they use and how often they return to papers they have already read.'), false));
+
+  test('prose with a single citation', () => assert.equal(isReferenceBlock(
+    'Retrieval quality depends on chunk size, as Smith (2021). Later work extends this to multilingual corpora and finds the same pattern across languages, disciplines and document lengths, with smaller effects in short texts.'), false));
+});
