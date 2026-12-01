@@ -26,6 +26,8 @@ A comprehensive guide to how semantic and hybrid search works in ZotSeek.
    - [Chunk Overlap](#chunk-overlap)
    - [Note Text Chunking](#note-text-chunking)
    - [Note Backfill for Already-Indexed Items](#note-backfill-for-already-indexed-items)
+   - [Partial Writes: Failed Chunks Never Count as Indexed](#partial-writes-failed-chunks-never-count-as-indexed)
+   - [Index Repair (Verify and Repair Index)](#index-repair-verify-and-repair-index)
 7. [Section-Aware Chunking](#section-aware-chunking)
    - [References Filtering](#references-filtering)
 8. [Performance Optimizations](#performance-optimizations)
@@ -780,6 +782,70 @@ Two consequences worth knowing:
 
 - **Re-running the backfill is safe but not free.** Items whose notes are already indexed come back with an unchanged content hash and are dropped before embedding or writing, but they are still extracted first.
 - **Resuming an interrupted backfill re-lists items the run had already reached.** The resume path rebuilds candidates from the same selection, and "already backfilled" is not one of its rules, so those items pay for a second extraction and are then dropped by the same unchanged-hash guard. Nothing is re-embedded or re-written.
+
+### Partial Writes: Failed Chunks Never Count as Indexed
+
+Until 1.23.0 an item with a chunk that failed to embed was written with the chunks that did embed and an `item_models` row carrying the content hash of the **full** extracted text (#53). Every later run then skipped it: bulk indexing because the item was present, auto-index because the hash matched. The missing passages were never retried and nothing showed it.
+
+`embedChunks()` now reports failures per item (`failedItemIds`, from the `${itemId}_${chunkIndex}` chunk id; an empty pipeline result counts as a failure, it used to drop the chunk silently), and the three write paths (bulk `indexItems`, auto-index `indexItemsSilent`, model switch `reindexForActiveModel`) build their rows through one function, `buildBatchWrite()`, which applies `planBatchWrites()` from `src/core/index-integrity.ts`:
+
+| Item | Chunks written | `item_models` row |
+|------|----------------|-------------------|
+| No failed chunk | all | written |
+| Failed chunk, first time under this model | the ones that embedded, replacing any from an earlier attempt | **none**: the item still counts as not indexed, so the next run retries it |
+| Failed chunk, already indexed under this model | **none**: its old chunks stay | **unchanged**: the old hash makes the next edit or repair retry it |
+
+The last row means a failed re-index never leaves an item worse than it was before the run. `putBatch(…, { skipItemModelsFor })` is the store side: those items get their chunks without an `item_models` upsert.
+
+### Index Repair (Verify and Repair Index)
+
+Three problems shared one cause, that an indexed item is never looked at again unless its text changes: partial writes from before the rule above (#53), note chunks written before schema v10 with `note_key IS NULL` (#52), and items chunked before the references fix (#68). One pass covers all three, because the content hash is computed from the chunk texts and embedding reuse matches stored chunk text exactly: re-extracting an item and comparing it with what is stored finds every case, and rewriting it re-embeds only chunk text that is new.
+
+```
+runIndexRepair({ modelId })                       (src/index.ts)
+        │   stops at once, and between items, if getActiveModelId() !== modelId
+        ▼
+listIndexedIdentities(modelId)                     every item with an item_models row,
+        │                                          any library, whatever indexScope says now
+        ▼
+per item:
+  missing / trashed ─────────────────────────────► skipped, counted
+  getItemChunkProfile()  hash, chunk count by text_source, note chunks without note_key
+        │
+        ▼
+  extract the way it was indexed:
+    mode  = 'full' if it has content/methods/findings chunks, else 'abstract'
+    notes = only if it already has note chunks (ChunkOptions.includeNotes)
+    chunk size and cap from the current preferences
+        │
+        ├── full mode, no document text, item has a PDF ───► kept as is (PDF unreachable)
+        │
+        ▼
+  repairReasons(profile, extracted)
+        ├── []  ───────────────────────────────────► untouched: no write, no indexed_at bump
+        └── content-changed | chunk-count-differs | note-links-missing
+                │
+                ▼
+        embedChunksWithReuse → buildBatchWrite → putBatch(replaceItems)
+```
+
+The pass is conservative by design: it repairs what is in the index and never resyncs it to today's preferences. Following the current `indexingMode` would strip the full text of every item if the setting had moved to Abstract, and following `indexNotes` would delete note chunks; a deliberate resync is clearing and re-indexing. Adding notes to items without them stays the job of the notes backfill.
+
+Delivery: a `BulkScope` variant `{ type: 'repair'; modelId }` is persisted for runs of 25 items or more, so a crash offers to resume (the resumed run re-checks every item; unchanged ones cost an extraction and no write). Two prefs, `zotseek.repair.done` and `zotseek.repair.offered`, hold JSON maps `modelId → REPAIR_VERSION`. After startup, once crash resume has settled, `maybeOfferRepair()` asks once per model; a model with nothing indexed is marked done without asking, and so is a model that `reindexForActiveModel` built from nothing. A completed pass records `done`; a cancelled one does not. Bumping `REPAIR_VERSION` offers the pass again to everyone.
+
+**Cost, measured.** On 2026-12-01 the pass ran over the maintainer's library: 2,601 items under `nomic-embed-text-v1.5`, 2,041 of them in Full Document mode, indexed with 1.22.x. It took 6,222 s (1 h 44 min) on a 14-thread Apple Silicon Mac.
+
+| | Result |
+|---|---|
+| Items checked | 2,598 (3 deleted since indexing) |
+| Repaired | 2,150: content changed 2,018, chunk count differs 1,825, note links missing 289 (an item can have several reasons) |
+| Untouched | 448 |
+| Passages embedded / reused | 23,305 / 124,755 |
+| Note chunks without `note_key` | 289 before, 0 after |
+| Chunks under the model | 146,793 before, 149,904 after |
+| Kept (PDF unreachable), unreadable, to retry | 0, 0, 0 |
+
+The design expected 15 to 60 minutes, with re-extraction (about 0.3 s per PDF of up to 40 pages) as the main cost. The pass took about 3 s per Full Document item, so the rest goes to re-embedding and writing. Chunks pack paragraphs up to `maxTokens`, so a paragraph the #68 chunker keeps or drops moves the boundary of every later chunk of the item, and reuse matches stored chunks by exact text: a chunk whose boundaries moved is embedded again even when most of its text is unchanged. `estimateRepairMinutes()` uses 3 s per Full Document item and 0.2 s per other item, and the dialogs say a slower computer takes longer. A chunker whose boundaries did not cascade would make future extractor fixes much cheaper to deliver.
 
 ---
 

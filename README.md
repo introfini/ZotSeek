@@ -357,6 +357,25 @@ Enable **"Also index child notes"** in Settings to make the text of notes attach
 - **If the setting is off**, the action stops and asks you to turn it on first; there would be no note text to add.
 - **Running it again is safe.** Items whose notes are already indexed are left untouched rather than rewritten, and are reported as such at the end of the run.
 
+### Verify and Repair Index
+
+**"Verify and Repair Index"**, in the same ZotSeek submenu, checks the index you already have and rewrites the items it no longer matches. It re-reads every item indexed with the current embedding model and compares what it reads now with what is stored:
+
+| What it repairs | Where it came from |
+|-----------------|--------------------|
+| Passages missing from an item | A passage that failed to embed was skipped, but the item was still recorded as fully indexed, so no later run tried it again (#53) |
+| Note results that open the parent item instead of the note | Notes indexed before 1.22.0 carry no link to the note they came from (#52) |
+| Body text skipped, reference lists kept | Full Document indexing before 1.23.0 (#68, see [References Filtering](#references-filtering)) |
+
+- **Asked once.** After updating, ZotSeek asks once per embedding model whether to run it now. **Later** leaves it in the menu.
+- **It repairs, it does not resync.** Each item is read again the way it was indexed: Abstract or Full Document, and its notes only if it already had them. It never switches an item's mode, and never adds or removes notes. A changed setting still takes Update Entire Library, Add Note Text to Existing Items, or clearing and rebuilding the index.
+- **Unchanged items are not touched.** Their entries are not rewritten.
+- **Cost.** Every item is read again (in Full Document mode, its PDF). Passages whose text is unchanged reuse their embeddings; passages whose text changed are embedded again. On a library of 2,601 items (2,041 of them in Full Document mode) upgrading from 1.22.8, the pass took 1 h 44 min on an Apple Silicon Mac: it repaired 2,150 items, embedded 23,305 passages again and reused 124,755. The confirmation shows an estimate for your library before it starts, and the pass runs in the background while you work.
+- **An item whose PDF cannot be read right now** (a linked file on a disconnected drive) keeps what it has instead of being reduced to its abstract.
+- **Interruptions:** pause, cancel and resume after a crash work as they do for Update Entire Library. Switching the embedding model stops the run; it covers one model at a time.
+
+From 1.23.0 on, an item with a passage that fails to embed is not recorded as indexed, so the next indexing run retries it. An item that was already in the index keeps its previous passages until a retry succeeds.
+
 ---
 
 ## Choose Your Embedding Model
