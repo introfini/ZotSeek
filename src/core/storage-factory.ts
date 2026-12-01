@@ -21,7 +21,10 @@ export interface IVectorStore {
   init(): Promise<void>;
 
   // Identity-keyed methods (preferred)
-  putBatch(embeddings: import('./vector-store-sqlite').PaperEmbedding[], options?: { replaceItems?: boolean }): Promise<void>;
+  putBatch(embeddings: import('./vector-store-sqlite').PaperEmbedding[], options?: { replaceItems?: boolean; skipItemModelsFor?: ReadonlySet<string> }): Promise<void>;
+  getItemChunkProfile(libraryKey: string, itemKey: string, modelId: string): Promise<import('./index-integrity').StoredItemProfile | null>;
+  listIndexedIdentities(modelId: string): Promise<Array<{ libraryKey: string; itemKey: string }>>;
+  countIndexedItems(modelId: string): Promise<number>;
   put(embedding: import('./vector-store-sqlite').PaperEmbedding): Promise<void>;
   getByIdentity(libraryKey: string, itemKey: string): Promise<import('./vector-store-sqlite').PaperEmbedding | undefined>;
   getItemChunksByIdentity(libraryKey: string, itemKey: string): Promise<import('./vector-store-sqlite').PaperEmbedding[]>;

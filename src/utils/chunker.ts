@@ -48,6 +48,10 @@ export interface ChunkOptions {
   maxChunks?: number;      // Max chunks per paper (default: 5)
   maxChars?: number;       // Hard character limit per chunk (must match embedding worker MAX_CHARS)
   totalPages?: number;     // Total pages from Zotero.Fulltext.getPages() for calibrated estimation
+  // Index child notes for this run regardless of the zotseek.indexNotes pref.
+  // Set by the repair pass, which keeps the notes an item already has and adds
+  // none (#52/#53); undefined means "follow the pref".
+  includeNotes?: boolean;
 }
 
 /**
@@ -69,7 +73,7 @@ export type IndexingMode = 'abstract' | 'full';
 // - 7000 tokens: ~45 seconds per chunk (too slow!)
 // - 500 tokens: ~0.3-0.5 seconds per chunk (very fast!)
 // With paragraph-level chunking, we need many more chunks
-const DEFAULT_OPTIONS: Omit<Required<ChunkOptions>, 'totalPages'> = {
+const DEFAULT_OPTIONS: Omit<Required<ChunkOptions>, 'totalPages' | 'includeNotes'> = {
   maxTokens: 2000,    // ~6000 chars - larger chunks for better context capture on Firefox 140+
   maxChunks: 100,     // Allow up to 100 paragraphs per paper (covers most papers)
   maxChars: 8000,     // Must match embedding worker MAX_CHARS (hard character ceiling)

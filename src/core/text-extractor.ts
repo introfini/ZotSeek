@@ -41,7 +41,7 @@ async function collectNoteChunks(
   title: string,
   options: ChunkOptions
 ): Promise<Chunk[]> {
-  if (!Zotero.Prefs.get('zotseek.indexNotes', true)) return [];
+  if (!(options.includeNotes ?? Zotero.Prefs.get('zotseek.indexNotes', true))) return [];
 
   const getNotes = (item as any).getNotes;
   if (typeof getNotes !== 'function') return [];
