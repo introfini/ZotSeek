@@ -7,7 +7,7 @@
  */
 
 import { selfTest, scenario, assertEq, assertTrue } from '../self-test';
-import { vectorStoreSQLite, PaperEmbedding } from '../../core/vector-store-sqlite';
+import { vectorStoreSQLite, VectorStoreSQLite, PaperEmbedding } from '../../core/vector-store-sqlite';
 import { getActiveModelId } from '../../core/model-registry';
 
 declare const Zotero: any;
@@ -81,6 +81,25 @@ selfTest.register('task-53-store', async () => {
       assertTrue(list.every((x) => !!x.libraryKey && !!x.itemKey), 'every identity has both keys');
     }),
   ];
+
+  results.push(await scenario('concurrent init calls share one attempt', async () => {
+    // Startup work and the lazy item-column init can both call init(); before
+    // the guard the second ATTACH failed with "database zotseek is already in
+    // use". A fresh instance with attachDatabase stubbed to fail fast touches
+    // no database and registers no hook.
+    const store: any = new VectorStoreSQLite();
+    let attaches = 0;
+    store.attachDatabase = async () => {
+      attaches++;
+      await Zotero.Promise.delay(50);
+      throw new Error('task-53 stop');
+    };
+    const settled = await Promise.allSettled([store.init(), store.init()]);
+    assertEq(attaches, 1, 'one attach for two concurrent callers');
+    assertTrue(settled.every((r) => r.status === 'rejected'), 'both callers see the failure');
+    await store.init().catch(() => undefined);
+    assertEq(attaches, 2, 'a failed attempt is not cached: a later call retries');
+  }));
 
   try {
     results.push(await scenario('putBatch skipItemModelsFor writes chunks and no item_models row', async () => {

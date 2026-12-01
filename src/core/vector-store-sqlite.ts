@@ -143,6 +143,8 @@ const MAX_TERM_MATCH_CHUNKS = 600;
 export class VectorStoreSQLite {
   private logger: Logger;
   private initialized = false;
+  /** The init attempt in flight, shared by concurrent callers. */
+  private initPromise: Promise<void> | null = null;
   private attached = false;
   private onConnectRegistered = false;
   private cache: {
@@ -217,7 +219,20 @@ export class VectorStoreSQLite {
    */
   async init(): Promise<void> {
     if (this.initialized) return;
+    // Concurrent callers share one attempt. Startup work and the item column's
+    // lazy init can both get here first; two attempts each ran ATTACH, and the
+    // second failed with "database zotseek is already in use". A failed
+    // attempt is not cached, so a later call retries.
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.runInit();
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
 
+  private async runInit(): Promise<void> {
     this.logger.info('Initializing SQLite vector store with separate database...');
 
     try {
