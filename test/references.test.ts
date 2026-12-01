@@ -119,6 +119,18 @@ describe('isReferenceBlock (inside the references region)', () => {
   test('a single APA entry', () => assert.equal(isReferenceBlock(
     'Altmann, E. M., & Gray, W. D. (2008). An integrated model of cognitive control in task switching. Psychological Review, 115(3), 602–639. https://doi.org/10.1037/0033-295X.115.3.602'), true));
 
+  // The three shapes that leaked on real PDFWorker text (invented entries):
+  // the page's running header glued in front of the first entry, an IEEE
+  // block with initials before surnames, and a block that starts mid-entry.
+  test('entries behind a running page header', () => assert.equal(isReferenceBlock(
+    'J. Soc. Sci. 2025, 15, 873 16 of 20 Almeida, R., Novak, J., & Ferreira, P. (2023). Leadership with machine learning: a review. Journal of Management Studies, 12(3), 44–61. Costa, D. (1995). Emotional work. Northern Press. Duarte, M., & Silva, T. (2004). What makes a team? Business Review, 82(1), 82–91.'), true));
+
+  test('an IEEE block with initials before surnames', () => assert.equal(isReferenceBlock(
+    '56 IEEE TRANSACTIONS ON SOMETHING, VOL. 26, NO. 1, JANUARY 2025 [18] S. E. Moreno, D. Su, and X.-Y. Lu, “Impacts of cooperative control on traffic,” Transp. Res. Rec., vol. 2324, no. 1, pp. 63–70, 2012. [19] K. Tanaka and L. Weber, “Anomaly detection in vehicle networks,” IEEE Access, vol. 7, pp. 1–15, 2019.'), true));
+
+  test('a block that starts in the middle of an entry', () => assert.equal(isReferenceBlock(
+    'Internet Res. 2014, 16, e121. [CrossRef] 21. Kovac, I.; Jansen, N.W.H.; Van Dijk, L.G.P.M.; Berg, R. Structured early consultation with the occupational physician. J. Occup. Rehabil. 2008, 18, 79–86. [CrossRef] 22. Pereira, K.I.; Van Der Beek, A.J. Worksite health promotion. Occup. Environ. Med. 2004, 61, 275–279.'), true));
+
   test('appendix prose', () => assert.equal(isReferenceBlock(
     'Appendix A. Interview protocol. Participants were asked to describe how they search their libraries, which tools they use and how often they return to papers they have already read.'), false));
 
