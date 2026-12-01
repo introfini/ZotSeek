@@ -74,6 +74,22 @@ describe('references in PDFWorker-shaped pages', () => {
     assert.ok(t.includes('References LATE examines'));
   });
 
+  test('a body paragraph opening with "References" keeps its text', () => {
+    const p1 = 'References were checked twice by two raters, and any duplicate entries were removed before the analysis began.';
+    const t = indexed([page(1, [body('ALPHA')]), page(2, [
+      'Two reviewers screened all records independently and resolved disagreements by discussion with a third reviewer.',
+      p1, 'Data availability: on request', 'References', 'Advani S, Lee K (2020) Title of the work. J Name 1:2–3',
+    ])]);
+    assert.ok(t.includes(p1));
+    assert.ok(!t.includes('Title of the work'));
+  });
+
+  test('indexes an appendix that opens with a dated sentence', () => {
+    const dated = page(3, ['Appendix A. Interview protocol', 'The interviews were conducted between March and June 2021 in three clinics, and each lasted about forty minutes.']);
+    const t = indexed([page(1, [body('ALPHA')]), page(2, [body('BETA'), 'References', ...ENTRIES]), dated]);
+    assert.ok(t.includes('The interviews were conducted'));
+  });
+
   test('a contents line reading "References" does not drop sparse-citation prose after it', () => {
     const t = indexed([page(1, ['Contents', 'Introduction 1', 'Methods 4', 'References']), page(2, [body('ALPHA'), CITED])]);
     assert.ok(t.includes('ALPHA examines'));

@@ -43,7 +43,9 @@ const HEADER_LINE = new RegExp(
 );
 
 /** Surname followed by initials: "Smith, J.", "Hotez PJ,", "Luo, X.S.;". */
-const ENTRY_HEAD = "[\\p{Lu}][\\p{L}'’\\-]{1,40},?\\s+[\\p{Lu}](?:\\.|[\\p{Lu}]{0,2}[,;])";
+// "Smith, J." needs the comma; "Hotez PJ," needs initials closed by , or ;.
+// So "Appendix A.", "Part I." and "In E. coli" are not entry heads.
+const ENTRY_HEAD = "[\\p{Lu}][\\p{L}'’\\-]{1,40}(?:,\\s+[\\p{Lu}]\\.|,?\\s+[\\p{Lu}]{1,3}[,;])";
 const NUMBERED_ENTRY = new RegExp('^(?:\\[\\d{1,4}\\]|\\d{1,4}\\.)\\s*' + ENTRY_HEAD, 'u');
 const ENTRY = new RegExp('^(?:(?:\\[\\d{1,4}\\]|\\d{1,4}\\.)\\s*)?' + ENTRY_HEAD, 'u');
 const YEAR = /\b(?:1[89]|20)\d{2}[a-z]?\b/;
@@ -97,39 +99,52 @@ function isBoundary(text: string, index: number): boolean {
   return index <= 0 || index >= text.length || /\s/.test(text[index]);
 }
 
-/** Case-sensitive occurrences of `needle` with whitespace or an edge on both sides. */
-function boundaryOccurrences(text: string, needle: string): number[] {
-  const found: number[] = [];
-  let from = 0;
-  for (;;) {
-    const pos = text.indexOf(needle, from);
-    if (pos < 0) return found;
-    if (isBoundary(text, pos - 1) && isBoundary(text, pos + needle.length)) found.push(pos);
-    from = pos + 1;
+const collapseWhitespace = (s: string) => s.replace(/\s+/g, ' ').trim();
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Case-sensitive occurrences of the header line with whitespace or an edge on
+ * both sides. Runs of whitespace inside the header match any run, because the
+ * sliding-window strategy collapses them.
+ */
+function headerOccurrences(text: string, line: string): Array<{ start: number; end: number }> {
+  const pattern = new RegExp(line.split(/\s+/).filter(Boolean).map(escapeRegExp).join('\\s+'), 'g');
+  const found: Array<{ start: number; end: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const end = match.index + match[0].length;
+    if (isBoundary(text, match.index - 1) && isBoundary(text, end)) found.push({ start: match.index, end });
+    pattern.lastIndex = match.index + 1;
   }
+  return found;
 }
 
 /**
  * Split the paragraph that holds the header at the header. The header text is
- * removed; every other paragraph is returned unchanged. `regionStart` is the
- * index of the first paragraph after the header, or `paragraphs.length` when
- * the header is not found (the region then starts on the next page).
+ * removed; every other paragraph is returned unchanged. An occurrence counts
+ * only when the raw line before the header ends the text before it (or the
+ * previous paragraph, at a paragraph start), so a body sentence that opens
+ * with "References" is never split. `regionStart` is the index of the first
+ * paragraph after the header, or `paragraphs.length` when no occurrence is
+ * confirmed (the region then starts on the next page).
  */
 export function splitAtReferencesHeader(
   paragraphs: string[],
   header: ReferencesHeader,
 ): { paragraphs: string[]; regionStart: number } {
+  const previous = header.previousLine === null ? null : collapseWhitespace(header.previousLine);
   for (let i = 0; i < paragraphs.length; i++) {
     const text = paragraphs[i];
-    const candidates = boundaryOccurrences(text, header.line);
-    if (candidates.length === 0) continue;
-
-    const pos = candidates.find((p) =>
-      p === 0 || (header.previousLine !== null && text.slice(0, p).trimEnd().endsWith(header.previousLine)),
-    ) ?? candidates[0];
+    const confirmed = headerOccurrences(text, header.line).find(({ start }) => {
+      if (start > 0) return previous !== null && collapseWhitespace(text.slice(0, start)).endsWith(previous);
+      if (i === 0) return previous === null;
+      return previous !== null && collapseWhitespace(paragraphs[i - 1]).endsWith(previous);
+    });
+    if (!confirmed) continue;
+    const pos = confirmed.start;
 
     const before = text.slice(0, pos).trim();
-    const after = text.slice(pos + header.line.length).trim();
+    const after = text.slice(confirmed.end).trim();
     const out = paragraphs.slice(0, i);
     if (before) out.push(before);
     const regionStart = out.length;

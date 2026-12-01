@@ -83,6 +83,36 @@ describe('splitAtReferencesHeader', () => {
       { paragraphs: ['Body ends. References were checked twice by two raters Data availability: on request', 'Advani S (2020) T.'], regionStart: 1 });
   });
 
+  // Final review: the header word opening an earlier body paragraph must not
+  // be taken for the header, or that paragraph's text changes.
+  test('skips an earlier paragraph that opens with the header word', () => {
+    const p0 = 'Two reviewers screened all records independently and resolved disagreements by discussion with a third reviewer.';
+    const p1 = 'References were checked twice by two raters, and any duplicate entries were removed before the analysis began.';
+    const p2 = 'Data availability: on request References Advani S, Lee K (2020) Title of the work. J Name 1:2–3';
+    assert.deepEqual(
+      splitAtReferencesHeader([p0, p1, p2], h('References', 'Data availability: on request')),
+      { paragraphs: [p0, p1, 'Data availability: on request', 'Advani S, Lee K (2020) Title of the work. J Name 1:2–3'], regionStart: 3 });
+  });
+
+  test('skips the header word at the start of the paragraph that holds the real header', () => {
+    const p = 'References were checked twice by two raters Data availability: on request References Advani S (2020) T.';
+    assert.deepEqual(
+      splitAtReferencesHeader([p], h('References', 'Data availability: on request')),
+      { paragraphs: ['References were checked twice by two raters Data availability: on request', 'Advani S (2020) T.'], regionStart: 1 });
+  });
+
+  test('an occurrence the previous line does not confirm opens the region on the next page instead', () => {
+    assert.deepEqual(
+      splitAtReferencesHeader(['Body.', 'References were checked.'], h('References', 'Some other line')),
+      { paragraphs: ['Body.', 'References were checked.'], regionStart: 2 });
+  });
+
+  test('finds a header with inner whitespace in sliding-window text, where runs are collapsed', () => {
+    assert.deepEqual(
+      splitAtReferencesHeader(['Body text ends here. Works Cited Smith J (2020) T.'], h('Works  Cited', 'Body  text ends here.')),
+      { paragraphs: ['Body text ends here.', 'Smith J (2020) T.'], regionStart: 1 });
+  });
+
   test('header not found: paragraphs unchanged, region starts after the page', () => {
     assert.deepEqual(splitAtReferencesHeader(['a', 'b'], h('References', null)), { paragraphs: ['a', 'b'], regionStart: 2 });
   });
@@ -141,6 +171,17 @@ describe('isReferenceBlock (inside the references region)', () => {
     startsWithNumberedEntry('1. ' + 'ACGT'.repeat(10000));
     assert.ok(Date.now() - t0 < 200, `took ${Date.now() - t0} ms`);
   });
+
+  // Final review: a heading word followed by one capital and a full stop
+  // ("Appendix A.", "Part I.", "In E. coli") is not an author entry, even
+  // when a year follows.
+  for (const p of [
+    'Appendix A. Interview protocol The interviews were conducted between March and June 2021 in three clinics, and each lasted about forty minutes.',
+    'In E. coli, the 2018 strain showed the same resistance profile as the reference isolates collected in the previous decade.',
+    'Part I. Foundations of retrieval, first published in 2020, covers indexing, ranking and evaluation in some depth, with worked examples drawn from library catalogues and a closing chapter on user studies.',
+  ]) {
+    test(`a dated opening is not an entry: ${p.slice(0, 24)}`, () => assert.equal(isReferenceBlock(p), false));
+  }
 
   test('appendix prose', () => assert.equal(isReferenceBlock(
     'Appendix A. Interview protocol. Participants were asked to describe how they search their libraries, which tools they use and how often they return to papers they have already read.'), false));
