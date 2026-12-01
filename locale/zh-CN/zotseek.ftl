@@ -329,6 +329,14 @@ zotseek-repair-summaryRetry = { $retry } 个条目有段落嵌入失败，将在
 zotseek-repair-cancelled = 索引检查已取消
 zotseek-repair-modelChanged = 嵌入模型已更改，检查已停止。请从菜单重新运行。
 zotseek-repair-failed = 索引检查失败：{ $error }
+zotseek-repair-offer-title = ZotSeek - 检查您的索引
+zotseek-repair-offer-message = 此版本的 ZotSeek 可以修复早期版本在索引中留下的缺口：嵌入失败后从未重试的段落、打开父条目而非笔记本身的笔记结果，以及上一版本跳过的正文（同时保留了参考文献列表）。
+
+    它会重新读取当前模型下已索引的 { $count } 个条目，只重写需要修复的条目。大约需要 { $minutes } 分钟，可以暂停或取消。
+
+    您也可以稍后从 ZotSeek 菜单运行：检查并修复索引。
+zotseek-repair-offer-checkNow = 立即检查
+zotseek-repair-offer-later = 稍后
 zotseek-repair-resumeMessage = 上一次“检查并修复索引”被中断。现在重新检查 { $count } 个已索引条目？
 
     已修复的条目不会被重写。

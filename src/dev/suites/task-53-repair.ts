@@ -69,6 +69,54 @@ async function indexedAt(pk: number, modelId: string): Promise<string | null> {
   return v ? String(v) : null;
 }
 
+const DONE_PREF = 'zotseek.repair.done';
+const OFFERED_PREF = 'zotseek.repair.offered';
+
+/**
+ * The one-time offer, with an injected confirm and a stub plugin so no dialog
+ * opens and no repair runs. Both prefs are restored afterwards.
+ */
+async function offerScenario(modelId: string): Promise<Scenario> {
+  return scenario('the repair is offered once per model', async () => {
+    const offer = Zotero.ZotSeek?._maybeOfferRepair;
+    assertTrue(typeof offer === 'function', 'Zotero.ZotSeek._maybeOfferRepair is not a function');
+    const saved = [DONE_PREF, OFFERED_PREF].map((k) => Zotero.Prefs.get(k, true));
+    const reset = () => { for (const k of [DONE_PREF, OFFERED_PREF]) Zotero.Prefs.clear(k, true); };
+    const read = (k: string) => JSON.parse(Zotero.Prefs.get(k, true) || '{}');
+    let ran = 0;
+    let indexing = false;
+    const plugin = { isIndexing: () => indexing, runRepair: async () => { ran++; } };
+    try {
+      reset();
+      assertEq(await offer(plugin, vectorStoreSQLite, () => false), 'offered', 'first start offers');
+      assertEq(await offer(plugin, vectorStoreSQLite, () => false), 'nothing', 'second start does not');
+      assertEq(read(OFFERED_PREF)[modelId], 1, 'offer recorded for the model');
+      assertEq(read(DONE_PREF)[modelId], undefined, 'Later does not mark it done');
+      assertEq(ran, 0, 'Later runs nothing');
+
+      reset();
+      assertEq(await offer(plugin, vectorStoreSQLite, () => true), 'offered', 'offered again after reset');
+      assertEq(ran, 1, 'Check now starts the repair');
+
+      reset();
+      indexing = true;
+      assertEq(await offer(plugin, vectorStoreSQLite, () => true), 'nothing', 'not while indexing');
+      assertEq(read(OFFERED_PREF)[modelId], undefined, 'and nothing recorded, so it is offered later');
+      indexing = false;
+
+      reset();
+      const emptyStore = { countIndexedItems: async () => 0 };
+      assertEq(await offer(plugin, emptyStore, () => true), 'marked-done', 'an empty model is not asked');
+      assertEq(read(DONE_PREF)[modelId], 1, 'and is marked done');
+    } finally {
+      [DONE_PREF, OFFERED_PREF].forEach((k, i) => {
+        if (saved[i] == null) Zotero.Prefs.clear(k, true);
+        else Zotero.Prefs.set(k, saved[i], true);
+      });
+    }
+  });
+}
+
 selfTest.register('task-53-repair', async () => {
   const modelId = getActiveModelId();
   const run = Zotero.ZotSeek?._runIndexRepair;
@@ -146,6 +194,7 @@ selfTest.register('task-53-repair', async () => {
       assertEq(summary.checked, 0, 'nothing checked');
       assertEq(await indexedAt(plain!.pk, modelId), before, 'indexed_at not bumped');
     }));
+    results.push(await offerScenario(modelId));
   } finally {
     // Safety net: put back anything a failed scenario left damaged.
     for (const c of [full, noted].filter(Boolean) as Candidate[]) {

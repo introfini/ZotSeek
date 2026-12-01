@@ -343,6 +343,14 @@ zotseek-repair-summaryRetry = { $retry ->
 zotseek-repair-cancelled = Index check cancelled
 zotseek-repair-modelChanged = The embedding model changed, so the check stopped. Run it again from the menu.
 zotseek-repair-failed = Index check failed: { $error }
+zotseek-repair-offer-title = ZotSeek - Check Your Index
+zotseek-repair-offer-message = This version of ZotSeek can repair gaps that earlier versions left in the index: passages that failed to embed and were never retried, note results that open the parent item instead of the note, and body text the previous version skipped while it kept reference lists.
+
+    It re-reads the { $count } items indexed with the current model and rewrites only the ones that need it. This takes about { $minutes } min, and you can pause or cancel it.
+
+    You can also run it later from the ZotSeek menu: Verify and Repair Index.
+zotseek-repair-offer-checkNow = Check Now
+zotseek-repair-offer-later = Later
 zotseek-repair-resumeMessage = A Verify and Repair Index run was interrupted. Check the { $count } indexed items again now?
 
     Items already repaired are not rewritten.

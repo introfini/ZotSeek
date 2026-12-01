@@ -38,6 +38,7 @@ import {
   itemIdFromChunkId, planBatchWrites, DOCUMENT_TEXT_SOURCES, canRunRepair, inferIndexedMode,
   shouldIncludeNotes, repairReasons, keepExistingOnEmptyFullExtraction, emptyRepairSummary,
   RepairSummary, parseVersionMap, recordRepairOutcome, estimateRepairMinutes,
+  decideRepairOffer, REPAIR_VERSION,
 } from './core/index-integrity';
 import { getChunkOptionsFromPrefs } from './utils/chunker';
 import { splitReusable, ReuseCandidate, StoredEmbeddings } from './core/embedding-reuse';
@@ -706,12 +707,65 @@ async function runIndexRepair(ctx: RepairContext): Promise<{ summary: RepairSumm
 
 /** Record a finished repair for the model, so it is neither offered nor needed again. */
 function recordRepairDone(modelId: string, completed: boolean): void {
+  if (!completed) return;
   try {
     const done = parseVersionMap(Zotero.Prefs.get(REPAIR_DONE_PREF, true));
     Zotero.Prefs.set(REPAIR_DONE_PREF, JSON.stringify(recordRepairOutcome(done, modelId, completed)), true);
   } catch (e: any) {
     Zotero.debug(`[ZotSeek] Could not record the repair outcome: ${e?.message || e}`);
   }
+}
+
+/** Ask "Check now" / "Later"; true means Check now. */
+function confirmRepairOffer(title: string, message: string): boolean {
+  const ps = Services.prompt;
+  const flags = ps.BUTTON_POS_0 * ps.BUTTON_TITLE_IS_STRING
+    + ps.BUTTON_POS_1 * ps.BUTTON_TITLE_IS_STRING
+    + ps.BUTTON_POS_0_DEFAULT;
+  const button = ps.confirmEx(
+    Zotero.getMainWindow(), title, message, flags,
+    getString('repair-offer-checkNow'), getString('repair-offer-later'), null, null, {}
+  );
+  return button === 0;
+}
+
+/**
+ * Offer the repair once per model after updating (delivery C in the spec).
+ *
+ * - The model was already offered this repair version, or repaired: nothing.
+ * - Nothing is indexed under the model: it is built entirely by this version
+ *   and never needs the repair, so it is marked done without asking.
+ * - An indexing run is active: nothing, and nothing recorded, so the next
+ *   start asks instead.
+ * - Otherwise one dialog. Either answer records the offer; "Check now" starts
+ *   the repair, "Later" leaves it to the menu.
+ *
+ * Module-level (pitfall #6); the confirm is injectable for the self-test.
+ */
+async function maybeOfferRepair(
+  plugin: { isIndexing(): boolean; runRepair(): Promise<void> },
+  store: Pick<IVectorStore, 'countIndexedItems'>,
+  confirm: (title: string, message: string) => boolean = confirmRepairOffer,
+): Promise<'offered' | 'marked-done' | 'nothing'> {
+  const modelId = getActiveModelId();
+  const done = parseVersionMap(Zotero.Prefs.get(REPAIR_DONE_PREF, true));
+  const offered = parseVersionMap(Zotero.Prefs.get(REPAIR_OFFERED_PREF, true));
+  const indexedCount = await store.countIndexedItems(modelId);
+  const decision = decideRepairOffer({ done, offered, modelId, indexedCount });
+
+  if (decision === 'mark-done') {
+    recordRepairDone(modelId, true);
+    return 'marked-done';
+  }
+  if (decision === 'nothing' || plugin.isIndexing()) return 'nothing';
+
+  Zotero.Prefs.set(REPAIR_OFFERED_PREF, JSON.stringify({ ...offered, [modelId]: REPAIR_VERSION }), true);
+  const checkNow = confirm(
+    getString('repair-offer-title'),
+    getString('repair-offer-message', { count: indexedCount, minutes: estimateRepairMinutes(indexedCount) })
+  );
+  if (checkNow) await plugin.runRepair();
+  return 'offered';
 }
 
 /**
@@ -896,8 +950,13 @@ class ZotSeekPlugin {
     // If a previous bulk indexing run was interrupted (cancel, crash, sleep,
     // plugin reload), offer to resume. Runs after auto-index manager so its
     // state is settled. Non-blocking — failure here doesn't fail startup.
+    // Then, once that has settled and no run is pending, offer the index
+    // repair once per model (#53, #52, #68).
     this.checkAndOfferResume().catch((e: any) => {
       this.logger.debug(`checkAndOfferResume failed: ${e?.message || e}`);
+    }).then(() => this.offerRepairAtStartup()).catch((e: any) => {
+      this.lastRepairOffer = `failed: ${e?.message || e}`;
+      this.logger.debug(`Repair offer failed: ${e?.message || e}`);
     });
 
     // Piggyback on Zotero's idle database maintenance to compact our own
@@ -2060,6 +2119,36 @@ class ZotSeekPlugin {
   }
 
   /**
+   * Outcome of the last startup repair offer, for diagnostics: the debug log
+   * of a dev session is reset when the self-test harness mounts, after it.
+   */
+  public lastRepairOffer: string = 'not run';
+
+  /** The startup side of the one-time repair offer; skipped while a run is pending. */
+  public async offerRepairAtStartup(): Promise<void> {
+    const Z = getZotero();
+    if (!Z) return;
+    try {
+      if (Z.Prefs.get(REPAIR_PENDING_PREF, true)) {
+        this.lastRepairOffer = 'skipped: a run is pending';
+        return;
+      }
+    } catch { /* no marker */ }
+    await this.ensureStoreReady();
+    if (!this.vectorStore) return;
+    this.lastRepairOffer = 'asking';
+    const outcome = await maybeOfferRepair(
+      {
+        isIndexing: () => this.indexing,
+        runRepair: () => this.runRepairWithProgress(getActiveModelId()),
+      },
+      this.vectorStore,
+    );
+    this.lastRepairOffer = outcome;
+    this.logger.info(`Repair offer at startup: ${outcome}`);
+  }
+
+  /**
    * Run the repair for a model with the progress window, and record the model
    * as done when the pass completes. Shared by the menu, the one-time offer and
    * crash resume.
@@ -2933,6 +3022,9 @@ class ZotSeekPlugin {
     try {
       await this.ensureStoreReady();
 
+      // A model indexed from nothing by this version needs no repair pass.
+      const startedEmpty = (await this.vectorStore!.countIndexedItems(activeModelId)) === 0;
+
       const missing = await this.vectorStore!.getItemsMissingModel(activeModelId);
 
       if (missing.length === 0) {
@@ -3037,6 +3129,7 @@ class ZotSeekPlugin {
       }
 
       this.logger.info(`reindexForActiveModel: indexed ${totalItemsIndexed} items (${totalChunksIndexed} chunks, ${totalFailedChunks} failed) for model ${activeModelId}`);
+      if (startedEmpty) recordRepairDone(activeModelId, true);
       try { itemRow.setIcon('chrome://zotero/skin/tick.png'); } catch { /* ignore */ }
       itemRow.setText(totalFailedChunks > 0
         ? `${totalChunksIndexed} chunks indexed (${totalFailedChunks} failed)`
@@ -3076,6 +3169,7 @@ if (Z) {
   // Exposed for runtime diagnostics/testing via execute_js
   Z.ZotSeek.StableProgressWindow = StableProgressWindow;
   Z.ZotSeek._runIndexRepair = runIndexRepair;
+  Z.ZotSeek._maybeOfferRepair = maybeOfferRepair;
 }
 
 // Also expose on _globalThis for bootstrap access
