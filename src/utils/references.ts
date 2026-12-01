@@ -43,7 +43,7 @@ const HEADER_LINE = new RegExp(
 );
 
 /** Surname followed by initials: "Smith, J.", "Hotez PJ,", "Luo, X.S.;". */
-const ENTRY_HEAD = "[\\p{Lu}][\\p{L}'’\\-]+,?\\s+[\\p{Lu}](?:\\.|[\\p{Lu}]{0,2}[,;])";
+const ENTRY_HEAD = "[\\p{Lu}][\\p{L}'’\\-]{1,40},?\\s+[\\p{Lu}](?:\\.|[\\p{Lu}]{0,2}[,;])";
 const NUMBERED_ENTRY = new RegExp('^(?:\\[\\d{1,4}\\]|\\d{1,4}\\.)\\s*' + ENTRY_HEAD, 'u');
 const ENTRY = new RegExp('^(?:(?:\\[\\d{1,4}\\]|\\d{1,4}\\.)\\s*)?' + ENTRY_HEAD, 'u');
 const YEAR = /\b(?:1[89]|20)\d{2}[a-z]?\b/;
@@ -60,10 +60,18 @@ const DOI_SIGNAL = /\b10\.\d{4,9}\/\S+/g;
  * on 30 real PDFs they let the density rule catch 83% of the text after the
  * header in articles (the rest being appendices, bios and tables) while
  * matching 0.18% of body text, mostly running headers.
+ *
+ * Each pattern starts only at the beginning of a word (the character before
+ * is consumed, since lookbehind is off-limits) and caps the surname at 40
+ * letters. Unanchored and uncapped, a long run of capitals such as a sequence
+ * listing restarted the match at every letter and backtracked over the rest
+ * of the run, which is quadratic.
  */
-const AUTHOR_SURNAME_FIRST_SIGNAL = /[\p{Lu}][\p{L}'’\-]+,\s(?:[\p{Lu}]\.\s?-?){1,3}/gu;
-const AUTHOR_VANCOUVER_SIGNAL = /[\p{Lu}][\p{L}'’\-]+\s[\p{Lu}]{1,3}[,.;]/gu;
-const AUTHOR_INITIALS_FIRST_SIGNAL = /(?:[\p{Lu}]\.\s?-?){1,3}\s?[\p{Lu}][\p{L}'’\-]+/gu;
+const WORD_START = "(?:^|[^\\p{L}'’\\-])";
+const SURNAME = "[\\p{Lu}][\\p{L}'’\\-]{1,40}";
+const AUTHOR_SURNAME_FIRST_SIGNAL = new RegExp(WORD_START + SURNAME + ',\\s(?:[\\p{Lu}]\\.\\s?-?){1,3}', 'gu');
+const AUTHOR_VANCOUVER_SIGNAL = new RegExp(WORD_START + SURNAME + '\\s[\\p{Lu}]{1,3}[,.;]', 'gu');
+const AUTHOR_INITIALS_FIRST_SIGNAL = new RegExp(WORD_START + '(?:[\\p{Lu}]\\.\\s?-?){1,3}\\s?' + SURNAME, 'gu');
 
 /** Fewest signals a block without an entry head needs to count as references. */
 export const REFERENCE_MIN_SIGNALS = 2;

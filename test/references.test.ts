@@ -131,6 +131,17 @@ describe('isReferenceBlock (inside the references region)', () => {
   test('a block that starts in the middle of an entry', () => assert.equal(isReferenceBlock(
     'Internet Res. 2014, 16, e121. [CrossRef] 21. Kovac, I.; Jansen, N.W.H.; Van Dijk, L.G.P.M.; Berg, R. Structured early consultation with the occupational physician. J. Occup. Rehabil. 2008, 18, 79–86. [CrossRef] 22. Pereira, K.I.; Van Der Beek, A.J. Worksite health promotion. Occup. Environ. Med. 2004, 61, 275–279.'), true));
 
+  // A sequence listing (ACGT...) or base64 in a supplementary PDF is one long
+  // run of letters with capitals. An unanchored author pattern restarted at
+  // every capital and backtracked over the rest of the run: 2.3 s for 40,000
+  // characters in V8, quadratic, on Zotero's main thread (compare #57).
+  test('stays fast on a long run of capital letters', () => {
+    const t0 = Date.now();
+    isReferenceBlock('ACGT'.repeat(10000));
+    startsWithNumberedEntry('1. ' + 'ACGT'.repeat(10000));
+    assert.ok(Date.now() - t0 < 200, `took ${Date.now() - t0} ms`);
+  });
+
   test('appendix prose', () => assert.equal(isReferenceBlock(
     'Appendix A. Interview protocol. Participants were asked to describe how they search their libraries, which tools they use and how often they return to papers they have already read.'), false));
 
