@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   REPAIR_VERSION, itemIdFromChunkId, planBatchWrites, inferIndexedMode, shouldIncludeNotes,
   repairReasons, keepExistingOnEmptyFullExtraction, canRunRepair, parseVersionMap,
-  decideRepairOffer, recordRepairOutcome, emptyRepairSummary,
+  decideRepairOffer, recordRepairOutcome, emptyRepairSummary, estimateRepairMinutes,
 } from '../src/core/index-integrity';
 
 const profile = (o: Partial<{ contentHash: string | null; chunkCount: number; sourceCounts: Record<string, number>; nullNoteKeyCount: number }> = {}) =>
@@ -92,4 +92,9 @@ test('emptyRepairSummary starts at zero for every reason', () => {
   const e = emptyRepairSummary();
   assert.deepEqual(e.reasons, { 'content-changed': 0, 'chunk-count-differs': 0, 'note-links-missing': 0 });
   assert.equal(e.checked + e.repaired + e.chunksEmbedded, 0);
+});
+
+describe('estimateRepairMinutes', () => {
+  test('never below one minute', () => assert.equal(estimateRepairMinutes(1), 1));
+  test('half a second per item, rounded up', () => assert.equal(estimateRepairMinutes(2601), 22));
 });

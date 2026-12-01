@@ -34,7 +34,12 @@ import { itemTreeIndexColumn } from './ui/item-tree-column';
 import { preferencesManager } from './ui/preferences';
 import { identityFromItem, libraryKeyFromLocalID, localItemIDFromIdentity } from './core/identity-resolver';
 import { getActiveModelId } from './core/model-registry';
-import { itemIdFromChunkId, planBatchWrites } from './core/index-integrity';
+import {
+  itemIdFromChunkId, planBatchWrites, DOCUMENT_TEXT_SOURCES, canRunRepair, inferIndexedMode,
+  shouldIncludeNotes, repairReasons, keepExistingOnEmptyFullExtraction, emptyRepairSummary,
+  RepairSummary, parseVersionMap, recordRepairOutcome, estimateRepairMinutes,
+} from './core/index-integrity';
+import { getChunkOptionsFromPrefs } from './utils/chunker';
 import { splitReusable, ReuseCandidate, StoredEmbeddings } from './core/embedding-reuse';
 import { initServerManager, shutdownServerManager } from './server/server-manager';
 import { registerModelsResourceSubstitution, verifyModelsResourceSubstitution } from './core/model-download';
@@ -63,6 +68,7 @@ import './dev/suites/task-47-z10-db-hooks';
 import './dev/suites/task-44-hybrid-backfill';
 import './dev/suites/task-53-store';
 import './dev/suites/task-53-partial-write';
+import './dev/suites/task-53-repair';
 import { collectCollectionItems } from './utils/collection-items';
 import { collectNoteBackfillItems, NoteBackfillDeps } from './utils/note-backfill';
 import { identityFromNotifierData } from './core/notifier-identity';
@@ -87,7 +93,10 @@ type BulkScope =
   // are resolved from zotseek.indexScope when the run starts and travel with
   // the marker, so a resumed run covers the libraries it began with even if
   // the preference changed in between.
-  | { type: 'notes-backfill'; libraryIds: number[] };
+  | { type: 'notes-backfill'; libraryIds: number[] }
+  // Verify and Repair Index for one model. Candidates are re-listed from the
+  // store on resume; the run stops if the active model is no longer this one.
+  | { type: 'repair'; modelId: string };
 
 interface PluginInfo {
   id: string;
@@ -410,12 +419,8 @@ async function buildBatchWrite(
   return out;
 }
 
-/**
- * Chunk types that carry document body text, as opposed to the title/abstract
- * summary chunk or a child note. 'fulltext' is not produced by the current
- * chunker but is a stored text_source value, so it is listed for safety.
- */
-const DOCUMENT_CHUNK_TYPES = new Set<string>(['methods', 'findings', 'content', 'fulltext']);
+/** Chunk types that carry document body text (one definition, in index-integrity). */
+const DOCUMENT_CHUNK_TYPES = DOCUMENT_TEXT_SOURCES;
 
 /**
  * Whether the item has a PDF attachment registered in Zotero, regardless of
@@ -525,6 +530,188 @@ async function filterReindexTargets(
   }
 
   return keep;
+}
+
+
+const REPAIR_PENDING_PREF = 'zotseek.bulkIndex.pendingScope';
+const REPAIR_DONE_PREF = 'zotseek.repair.done';
+const REPAIR_OFFERED_PREF = 'zotseek.repair.offered';
+const REPAIR_BATCH_SIZE = 10;
+const REPAIR_RESUME_THRESHOLD = 25;
+
+interface RepairContext {
+  store: IVectorStore;
+  logger: { info(...a: any[]): void; warn(...a: any[]): void; debug(...a: any[]): void };
+  modelId: string;
+  /** Candidates; null entries count as vanished. Omitted: every indexed item. */
+  items?: any[];
+  progress?: StableProgressWindow;
+}
+
+/** Thrown from progress callbacks to stop a repair; never escapes runIndexRepair. */
+class RepairStopped extends Error {}
+
+/**
+ * Verify and Repair Index: re-extract every item indexed under the model the
+ * way it was indexed (its own mode, its notes only if it already has note
+ * chunks, current chunk size and cap) and rewrite only the items whose stored
+ * chunks no longer match: changed text (#68), missing chunks (#53), note chunks
+ * without a note_key (#52). Unchanged items are never written. Rewrites go
+ * through embedding reuse, so only text that is new is embedded.
+ *
+ * Module-level (pitfall #6), and reached from the self-test through
+ * Zotero.ZotSeek._runIndexRepair.
+ *
+ * Returns completed: false when cancelled or when the active model is not the
+ * one the run is for; the caller records the model as done only on completion.
+ */
+async function runIndexRepair(ctx: RepairContext): Promise<{ summary: RepairSummary; completed: boolean }> {
+  const { store, logger, modelId, progress } = ctx;
+  const summary = emptyRepairSummary();
+  if (!canRunRepair(modelId, getActiveModelId())) {
+    logger.warn(`Repair for ${modelId} not started: the active model is ${getActiveModelId()}`);
+    return { summary, completed: false };
+  }
+
+  let items: any[];
+  if (ctx.items) {
+    items = ctx.items;
+  } else {
+    const identities = await store.listIndexedIdentities(modelId);
+    items = identities.map((identity) => {
+      const id = localItemIDFromIdentity(identity);
+      return id != null ? Zotero.Items.get(id) || null : null;
+    });
+  }
+
+  const persistMarker = !ctx.items && items.length >= REPAIR_RESUME_THRESHOLD;
+  if (persistMarker) {
+    try {
+      Zotero.Prefs.set(REPAIR_PENDING_PREF, JSON.stringify({ type: 'repair', modelId } as BulkScope), true);
+    } catch (e: any) {
+      logger.debug(`Could not persist repair resume scope: ${e?.message || e}`);
+    }
+  }
+  const clearMarker = () => {
+    if (!persistMarker) return;
+    try { Zotero.Prefs.clear(REPAIR_PENDING_PREF, true); } catch { /* ignore */ }
+  };
+
+  const checkpoint = async () => {
+    if (progress) {
+      await progress.waitIfPaused();
+      if (progress.isCancelled()) throw new RepairStopped('Cancelled by user');
+    }
+    if (!canRunRepair(modelId, getActiveModelId())) {
+      throw new RepairStopped(`the active model changed to ${getActiveModelId()}`);
+    }
+  };
+
+  try {
+    for (let start = 0; start < items.length; start += REPAIR_BATCH_SIZE) {
+      const batch = items.slice(start, start + REPAIR_BATCH_SIZE);
+      const toRewrite: ExtractedChunks[] = [];
+      const reasonsByItem = new Map<number, ReturnType<typeof repairReasons>>();
+
+      for (let k = 0; k < batch.length; k++) {
+        await checkpoint();
+        const item = batch[k];
+        progress?.updateProgressWithETA(
+          getString('repair-checking', { current: start + k + 1, total: items.length }),
+          start + k, items.length
+        );
+        if (!item || item.deleted) {
+          summary.skippedMissing++;
+          continue;
+        }
+        if (hasExcludeTag(item)) continue;
+        const identity = identityFromItem(item);
+        const profile = identity
+          ? await store.getItemChunkProfile(identity.libraryKey, identity.itemKey, modelId)
+          : null;
+        if (!profile) {
+          summary.skippedMissing++;
+          continue;
+        }
+        summary.checked++;
+
+        const mode = inferIndexedMode(profile);
+        const extracted = await textExtractor.extractChunksFromItem(item, mode, {
+          ...getChunkOptionsFromPrefs(Zotero),
+          includeNotes: shouldIncludeNotes(profile),
+        });
+        if (!extracted) {
+          summary.skippedUnreadable++;
+          continue;
+        }
+        const hasDocument = extracted.chunks.some((c) => DOCUMENT_TEXT_SOURCES.has(c.type));
+        if (mode === 'full' && !hasDocument
+            && keepExistingOnEmptyFullExtraction(mode, hasDocument, await hasPDFAttachment(item))) {
+          summary.keptUnreachable++;
+          logger.warn(`Repair: kept "${extracted.title}" as is, its PDF gave no text (unreachable?)`);
+          continue;
+        }
+
+        const reasons = repairReasons(profile, { contentHash: extracted.contentHash, chunkCount: extracted.chunks.length });
+        if (reasons.length === 0) {
+          summary.untouched++;
+          continue;
+        }
+        logger.debug(`Repair: "${extracted.title}" needs ${reasons.join(', ')}`);
+        reasonsByItem.set(extracted.itemId, reasons);
+        toRewrite.push(extracted);
+      }
+
+      if (toRewrite.length === 0) continue;
+
+      const chunks: ChunkForEmbedding[] = [];
+      for (const e of toRewrite) {
+        for (const c of e.chunks) chunks.push({ id: `${e.itemId}_${c.index}`, text: c.text, title: e.title });
+      }
+      const embedded = await embedChunksWithReuse(store, toRewrite, chunks, async () => { await checkpoint(); });
+      summary.chunksReused += embedded.reused;
+      summary.chunksEmbedded += embedded.embeddings.size - embedded.reused;
+
+      const write = await buildBatchWrite(store, toRewrite, embedded, logger, 'repair');
+      await store.putBatch(write.embeddings, { replaceItems: true, skipItemModelsFor: write.skipItemModelsFor });
+      itemTreeIndexColumn.invalidate(toRewrite.map((e) => e.itemId));
+
+      summary.retryLater += write.keptOldItemIds.size + write.skipItemModelsFor.size;
+      for (const itemId of write.recordedItemIds) {
+        summary.repaired++;
+        for (const reason of reasonsByItem.get(itemId) || []) summary.reasons[reason]++;
+      }
+    }
+  } catch (e: any) {
+    if (e instanceof RepairStopped) {
+      logger.info(`Repair stopped: ${e.message}`);
+      // An explicit stop is the user's choice (or a model switch): no resume prompt.
+      clearMarker();
+      return { summary, completed: false };
+    }
+    // Anything else leaves the marker, so the next start can offer to resume.
+    throw e;
+  }
+
+  clearMarker();
+  logger.info(
+    `Repair of ${modelId}: ${summary.checked} checked, ${summary.repaired} repaired ` +
+    `(${JSON.stringify(summary.reasons)}), ${summary.untouched} untouched, ` +
+    `${summary.chunksEmbedded} embedded, ${summary.chunksReused} reused, ` +
+    `${summary.skippedMissing} missing, ${summary.skippedUnreadable} unreadable, ` +
+    `${summary.keptUnreachable} kept (PDF unreachable), ${summary.retryLater} to retry`
+  );
+  return { summary, completed: true };
+}
+
+/** Record a finished repair for the model, so it is neither offered nor needed again. */
+function recordRepairDone(modelId: string, completed: boolean): void {
+  try {
+    const done = parseVersionMap(Zotero.Prefs.get(REPAIR_DONE_PREF, true));
+    Zotero.Prefs.set(REPAIR_DONE_PREF, JSON.stringify(recordRepairOutcome(done, modelId, completed)), true);
+  } catch (e: any) {
+    Zotero.debug(`[ZotSeek] Could not record the repair outcome: ${e?.message || e}`);
+  }
 }
 
 /**
@@ -882,6 +1069,37 @@ class ZotSeekPlugin {
     } catch {
       // Corrupt pref — clear it and move on
       try { Z.Prefs.clear(PENDING_PREF, true); } catch { /* ignore */ }
+      return;
+    }
+
+    // A repair re-checks every indexed item; which ones the interrupted run
+    // reached is not recorded, and re-checking an unchanged item costs an
+    // extraction but no write.
+    if (scope.type === 'repair') {
+      const clear = () => { try { Z.Prefs.clear(PENDING_PREF, true); } catch { /* ignore */ } };
+      if (!canRunRepair(scope.modelId, getActiveModelId())) {
+        this.logger.info(`Repair resume marker for ${scope.modelId} dropped: the active model is ${getActiveModelId()}`);
+        clear();
+        return;
+      }
+      await this.ensureStoreReady();
+      if (!this.vectorStore) return;
+      const count = await this.vectorStore.countIndexedItems(scope.modelId);
+      if (count === 0) {
+        clear();
+        return;
+      }
+      const proceed = Services.prompt.confirm(
+        Z.getMainWindow(),
+        getString('repair-title'),
+        getString('repair-resumeMessage', { count })
+      );
+      if (!proceed) {
+        clear();
+        this.logger.info('User declined to resume the repair — clearing marker');
+        return;
+      }
+      await this.runRepairWithProgress(scope.modelId);
       return;
     }
 
@@ -1280,6 +1498,12 @@ class ZotSeekPlugin {
     backfillNotesItem.setAttribute('label', getString('menu-backfillNotes'));
     backfillNotesItem.addEventListener('command', () => this.onBackfillNotes());
 
+    // Create "Verify and Repair Index" menu item
+    const repairIndexItem = doc.createXULElement('menuitem');
+    repairIndexItem.id = 'zotseek-repair-index';
+    repairIndexItem.setAttribute('label', getString('menu-repairIndex'));
+    repairIndexItem.addEventListener('command', () => this.onRepairIndex());
+
     const submenuSeparator2 = doc.createXULElement('menuseparator');
     submenuSeparator2.id = 'zotseek-submenu-separator-2';
 
@@ -1295,6 +1519,7 @@ class ZotSeekPlugin {
     submenuPopup.appendChild(indexCollectionItem);
     submenuPopup.appendChild(indexLibraryItem);
     submenuPopup.appendChild(backfillNotesItem);
+    submenuPopup.appendChild(repairIndexItem);
     submenuPopup.appendChild(submenuSeparator2);
     submenuPopup.appendChild(removeFromIndexItem);
 
@@ -1803,6 +2028,105 @@ class ZotSeekPlugin {
     if (!confirmed) return;
 
     await this.indexItems(candidates, { type: 'notes-backfill', libraryIds });
+  }
+
+  /**
+   * Verify and Repair Index (menu): confirm, then check every item indexed
+   * with the active model and rewrite the ones that no longer match.
+   */
+  public async onRepairIndex(): Promise<void> {
+    if (this.indexing) {
+      this.showAlert(getString('indexing-alreadyInProgress'));
+      return;
+    }
+    const Z = getZotero();
+    if (!Z) return;
+    await this.ensureStoreReady();
+    if (!this.vectorStore) return;
+
+    const modelId = getActiveModelId();
+    const count = await this.vectorStore.countIndexedItems(modelId);
+    if (count === 0) {
+      this.showAlert(getString('repair-none'));
+      return;
+    }
+    const confirmed = Services.prompt.confirm(
+      Z.getMainWindow(),
+      getString('repair-title'),
+      getString('repair-confirmMsg', { count, minutes: estimateRepairMinutes(count) })
+    );
+    if (!confirmed) return;
+    await this.runRepairWithProgress(modelId);
+  }
+
+  /**
+   * Run the repair for a model with the progress window, and record the model
+   * as done when the pass completes. Shared by the menu, the one-time offer and
+   * crash resume.
+   *
+   * @param items Check only these items (diagnostics); a partial run never
+   *   marks the model as done.
+   */
+  public async runRepairWithProgress(modelId: string, items?: any[]): Promise<void> {
+    if (this.indexing) {
+      this.showAlert(getString('indexing-alreadyInProgress'));
+      return;
+    }
+    await this.ensureStoreReady();
+    if (!this.vectorStore) return;
+
+    this.indexing = true;
+    const startedAt = Date.now();
+    const progress = new StableProgressWindow({
+      title: getString('repair-title'),
+      cancelCallback: () => this.logger.info('Repair cancelled by user'),
+    });
+    try {
+      progress.updateProgress(getString('repair-starting'), null);
+      const { summary, completed } = await runIndexRepair({
+        store: this.vectorStore, logger: this.logger, modelId, progress, items,
+      });
+      recordRepairDone(modelId, completed && !items);
+      if (!completed) {
+        if (progress.isCancelled()) {
+          showQuickNotification(getString('repair-cancelled'), 'default', 3000);
+        } else {
+          progress.error(getString('repair-modelChanged'), false);
+          setTimeout(() => progress.close(), 10000);
+        }
+        return;
+      }
+
+      const tick = 'chrome://zotero/skin/tick.png';
+      progress.setHeadline(getString('repair-complete'));
+      progress.addLine(getString('repair-summaryChecked', { checked: summary.checked, repaired: summary.repaired }), tick);
+      if (summary.repaired > 0) {
+        progress.addLine(getString('repair-summaryReasons', {
+          changed: summary.reasons['content-changed'],
+          missing: summary.reasons['chunk-count-differs'],
+          notes: summary.reasons['note-links-missing'],
+        }));
+        progress.addLine(getString('repair-summaryChunks', { embedded: summary.chunksEmbedded, reused: summary.chunksReused }));
+      }
+      const skipped = summary.skippedMissing + summary.skippedUnreadable + summary.keptUnreachable;
+      if (skipped > 0) {
+        progress.addLine(getString('repair-summarySkipped', { count: skipped }));
+      }
+      if (summary.retryLater > 0) {
+        progress.addLine(getString('repair-summaryRetry', { retry: summary.retryLater }), 'chrome://zotero/skin/cross.png');
+      }
+      progress.addLine(getString('indexing-completeDuration', { duration: this.formatDuration(Date.now() - startedAt) }), tick);
+      progress.complete(getString('repair-complete'), true);
+    } catch (error: any) {
+      const message = error?.message || String(error);
+      this.logger.error(`Repair failed: ${message}`);
+      if (error?.stack) Zotero.debug(error.stack);
+      progress.error(getString('repair-failed', { error: message }), false);
+      setTimeout(() => progress.close(), 10000);
+      this.showAlert(getString('repair-failed', { error: message }));
+    } finally {
+      this.indexing = false;
+    }
   }
 
 
@@ -2751,6 +3075,7 @@ if (Z) {
   Z.ZotSeek = addon;
   // Exposed for runtime diagnostics/testing via execute_js
   Z.ZotSeek.StableProgressWindow = StableProgressWindow;
+  Z.ZotSeek._runIndexRepair = runIndexRepair;
 }
 
 // Also expose on _globalThis for bootstrap access

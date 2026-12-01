@@ -11,6 +11,7 @@ zotseek-menu-indexSelected = Index Selected Items
 zotseek-menu-indexCollection = Index Current Collection
 zotseek-menu-updateLibrary = Update Entire Library
 zotseek-menu-backfillNotes = Add Note Text to Existing Items
+zotseek-menu-repairIndex = Verify and Repair Index
 zotseek-menu-removeFromIndex = Remove from Index
 zotseek-menu-findRelated = Find Related Documents
 
@@ -309,6 +310,42 @@ zotseek-notesBackfill-confirmMsg = { $count } indexed item(s) have notes that ar
     Their notes will be indexed and the rest of their content is reused, so this is much faster than a full re-index. Each item's PDF is still read again, so allow several minutes.
 
     Continue?
+
+# "Verify and Repair Index": re-reads every indexed item the way it was indexed and
+# rewrites only the items whose index is incomplete or out of date (#52, #53, #68).
+zotseek-repair-title = ZotSeek - Verify and Repair Index
+zotseek-repair-confirmMsg = ZotSeek will re-read the { $count } items indexed with the current model and rewrite only the ones whose index is incomplete or out of date.
+
+    Each item keeps the mode it was indexed in, and its notes only if it already had them. Unchanged items are not touched, and unchanged passages are not embedded again.
+
+    This takes about { $minutes } min. You can pause or cancel it. Continue?
+zotseek-repair-none = Nothing is indexed with the current embedding model yet, so there is nothing to verify.
+zotseek-repair-starting = Preparing the check...
+zotseek-repair-checking = Checking item { $current } of { $total }
+zotseek-repair-complete = Index verified
+zotseek-repair-summaryChecked = { $checked } { $checked ->
+    [one] item
+   *[other] items
+} checked, { $repaired } repaired
+zotseek-repair-summaryReasons = Changed text: { $changed } · missing passages: { $missing } · note links: { $notes }
+zotseek-repair-summaryChunks = { $embedded } { $embedded ->
+    [one] passage
+   *[other] passages
+} embedded, { $reused } reused
+zotseek-repair-summarySkipped = { $count } { $count ->
+    [one] item
+   *[other] items
+} skipped (deleted, unreadable or PDF unavailable)
+zotseek-repair-summaryRetry = { $retry ->
+    [one] 1 item had a passage that failed to embed; it will be retried on the next run
+   *[other] { $retry } items had a passage that failed to embed; they will be retried on the next run
+}
+zotseek-repair-cancelled = Index check cancelled
+zotseek-repair-modelChanged = The embedding model changed, so the check stopped. Run it again from the menu.
+zotseek-repair-failed = Index check failed: { $error }
+zotseek-repair-resumeMessage = A Verify and Repair Index run was interrupted. Check the { $count } indexed items again now?
+
+    Items already repaired are not rewritten.
 zotseek-indexing-noItemsSelected = No items selected
 zotseek-indexing-removedItems = Removed { $count } item(s) from index
 zotseek-indexing-notInIndex = Selected items were not in the index

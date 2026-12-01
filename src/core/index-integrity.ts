@@ -170,6 +170,18 @@ export function decideRepairOffer(s: {
   return 'offer';
 }
 
+/**
+ * Seconds per item for the repair estimate. Measured on 2026-12-01: about
+ * 0.3 s to re-extract a PDF of up to 40 pages; longer PDFs, notes and the
+ * occasional re-embedding take more, so the estimate rounds that up.
+ */
+export const REPAIR_SECONDS_PER_ITEM = 0.5;
+
+/** Whole minutes, never below one, for the confirm and offer dialogs. */
+export function estimateRepairMinutes(itemCount: number): number {
+  return Math.max(1, Math.ceil((itemCount * REPAIR_SECONDS_PER_ITEM) / 60));
+}
+
 /** A completed pass records the model as done; a cancelled one does not. */
 export function recordRepairOutcome(
   done: Record<string, number>,
