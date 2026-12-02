@@ -2,6 +2,14 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
+## [1.22.9] - 2026-12-02
+
+### Fixed
+- Cursor can connect to ZotSeek's MCP server again. After connecting, an MCP client may ask the server for a stream of server-initiated messages, which ZotSeek does not offer. The MCP specification says the server then answers 405 Method Not Allowed, and the official MCP client library treats that answer as "no stream" and carries on. Zotero answered 400 Bad Request on ZotSeek's behalf instead, which the library reports as a failed stream and Cursor treated as a failed connection (#71). Claude Code was not affected.
+
+### Technical
+- The MCP endpoint lists `GET` and `DELETE` in `supportedMethods` and answers both with `405` and `Allow: POST`. Zotero's server answers `400 Endpoint does not support method` itself, before `init` runs, for any method missing from that list. Zotero's table of reason phrases has no 405, so the status line reads `405 undefined`, as it already did for `202`; clients read the code. Verified on Zotero 10.0.9 with `curl` and with the MCP TypeScript SDK 1.27.1 client, which connects, lists the tools and calls one without reporting an error.
+
 ## [1.22.8] - 2026-11-28
 
 ### Changed
