@@ -326,6 +326,24 @@ selfTest.register('mcp-server', async () => {
     }
   }));
 
+  scenarios.push(await scenario('end-to-end: GET on the MCP endpoint is 405, not 400', async () => {
+    // Issue #71: proves Zotero lets GET through to init instead of answering
+    // 400 itself, which the handler-level tests cannot see.
+    const port = Zotero.Server?.port;
+    if (!port) return;
+    const wasRegistered = isRegistered();
+    registerEndpoints();
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/zotseek/mcp`, {
+        headers: { Accept: 'text/event-stream', 'Zotero-Allowed-Request': '1' },
+      });
+      assertEq(resp.status, 405, 'HTTP status');
+      assertEq(resp.headers.get('Allow'), 'POST', 'Allow header');
+    } finally {
+      if (!wasRegistered) unregisterEndpoints();
+    }
+  }));
+
   scenarios.push(await scenario('end-to-end: REST /zotseek/stats over HTTP', async () => {
     const port = Zotero.Server?.port;
     if (!port) return;

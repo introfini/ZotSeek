@@ -2,8 +2,8 @@
  * MCP (Model Context Protocol) endpoint over Zotero's local HTTP server.
  *
  * Implements the minimal stateless subset of the Streamable HTTP transport:
- * JSON-RPC 2.0 over POST, plain application/json responses, no SSE, no
- * sessions (no Mcp-Session-Id — permitted by the MCP spec and deliberate:
+ * JSON-RPC 2.0 over POST, plain application/json responses, no SSE (GET and
+ * DELETE get the 405 the spec requires), no sessions (no Mcp-Session-Id — permitted by the MCP spec and deliberate:
  * Zotero's DB connection can recycle mid-session, so the less state the
  * better; see CLAUDE.md pitfall #11).
  *
@@ -120,7 +120,9 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
-type EndpointResponse = [number, string, string];
+// Zotero's _generateResponse() takes either a Content-Type string or an
+// object of headers as the second element.
+type EndpointResponse = [number, string | Record<string, string>, string];
 
 function rpcError(id: any, code: number, message: string): object {
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
@@ -170,6 +172,16 @@ export async function handleMcpRequest(requestData: any): Promise<EndpointRespon
     return err(403, null, -32600, 'Forbidden: non-local Origin');
   }
 
+  // Issue #71. A client opens the optional SSE stream with GET; a server
+  // without one MUST answer 405, which the MCP SDK takes as "no stream" and
+  // moves on. DELETE ends a session, and we never hand one out. Zotero's
+  // responseCodes table has no 405, so the reason phrase reads "undefined";
+  // clients check the code, as with 202 below.
+  const method = requestData?.method;
+  if (method === 'GET' || method === 'DELETE') {
+    return [405, { 'Content-Type': 'text/plain', Allow: 'POST' }, 'Method Not Allowed\n'];
+  }
+
   const msg = requestData?.data;
   if (
     !msg || typeof msg !== 'object' || Array.isArray(msg) ||
@@ -178,18 +190,19 @@ export async function handleMcpRequest(requestData: any): Promise<EndpointRespon
     return err(400, null, -32600, 'Invalid JSON-RPC 2.0 request');
   }
 
-  const { id, method, params } = msg;
+  const { id, params } = msg;
+  const rpcMethod: string = msg.method;
 
   // Notifications (no response body expected). 202 per the MCP spec.
   // Zotero's responseCodes table has no 202 entry, so the status line's
   // reason phrase comes out as "undefined" — harmless; clients ignore
   // reason phrases, and the status code itself is correct.
-  if (method.startsWith('notifications/')) {
+  if (rpcMethod.startsWith('notifications/')) {
     return [202, 'text/plain', ''];
   }
 
   try {
-    switch (method) {
+    switch (rpcMethod) {
       case 'initialize': {
         const requested = params?.protocolVersion;
         const protocolVersion =
@@ -212,7 +225,7 @@ export async function handleMcpRequest(requestData: any): Promise<EndpointRespon
       case 'tools/call':
         return callTool(id, params);
       default:
-        return err(200, id, -32601, `Method not found: ${method}`);
+        return err(200, id, -32601, `Method not found: ${rpcMethod}`);
     }
   } catch (e: any) {
     return err(200, id, -32603, e?.message || 'Internal error');
@@ -226,7 +239,9 @@ export async function handleMcpRequest(requestData: any): Promise<EndpointRespon
  */
 export function ZotSeekMCPEndpoint(this: any) {}
 ZotSeekMCPEndpoint.prototype = {
-  supportedMethods: ['POST'],
+  // GET and DELETE are listed only so they reach init and get a 405: Zotero
+  // answers 400 itself for a method missing here (issue #71).
+  supportedMethods: ['POST', 'GET', 'DELETE'],
   supportedDataTypes: ['application/json'],
   permitBookmarklet: false,
   init: handleMcpRequest,
