@@ -2,7 +2,7 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
-## [Unreleased]
+## [1.23.0-beta.1] - 2026-12-02
 
 ### Added
 - **Verify and Repair Index**, in the ZotSeek submenu: re-reads every item indexed with the current embedding model and rewrites only the items whose index no longer matches what it reads now: passages that failed to embed in earlier versions (#53), note chunks written before 1.22.0 that open the parent item instead of the note (#52), and items chunked before the references fix below (#68). Each item is read the way it was indexed (its own Abstract or Full Document mode, its notes only if it already had them), so the pass never switches modes or turns note indexing on or off for an item. An item whose PDF or snapshot file is not on this computer (a linked file on a disconnected drive, a file not downloaded yet) is kept as it is. Unchanged items are not rewritten, and unchanged passages reuse their embeddings. Pause, cancel and resume after a crash work as they do for Update Entire Library. On the maintainer's library (2,601 items, 2,041 in Full Document mode, indexed with 1.22.x) it took 1 h 44 min and repaired 2,150 items: 2,018 with changed text, 1,825 with a different passage count, 289 with note links missing (an item can have several reasons).
