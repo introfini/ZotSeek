@@ -20,7 +20,7 @@ The endpoints ride on Zotero's built-in HTTP server, which must be enabled: **Se
 
 ### 3. Connect your MCP client
 
-The MCP endpoint is at `http://localhost:23119/zotseek/mcp` (Streamable HTTP transport, stateless).
+The MCP endpoint is at `http://localhost:23119/zotseek/mcp` (Streamable HTTP transport, stateless). It answers JSON-RPC over `POST` with plain JSON responses and offers no server-sent event stream: a `GET` to open one, or a `DELETE` to end a session, gets `405 Method Not Allowed`, which MCP clients take as "no stream" and carry on.
 
 For **Claude Code**, add it with:
 

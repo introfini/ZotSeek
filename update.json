@@ -3,8 +3,8 @@
     "zotseek@zotero.org": {
       "updates": [
         {
-          "version": "1.22.8",
-          "update_link": "https://github.com/introfini/ZotSeek/releases/download/v1.22.8/zotseek-1.22.8.xpi",
+          "version": "1.22.9",
+          "update_link": "https://github.com/introfini/ZotSeek/releases/download/v1.22.9/zotseek-1.22.9.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "7.999",
