@@ -26,6 +26,8 @@ A comprehensive guide to how semantic and hybrid search works in ZotSeek.
    - [Chunk Overlap](#chunk-overlap)
    - [Note Text Chunking](#note-text-chunking)
    - [Note Backfill for Already-Indexed Items](#note-backfill-for-already-indexed-items)
+   - [Partial Writes: Failed Chunks Never Count as Indexed](#partial-writes-failed-chunks-never-count-as-indexed)
+   - [Index Repair (Verify and Repair Index)](#index-repair-verify-and-repair-index)
 7. [Section-Aware Chunking](#section-aware-chunking)
    - [References Filtering](#references-filtering)
 8. [Performance Optimizations](#performance-optimizations)
@@ -781,6 +783,76 @@ Two consequences worth knowing:
 - **Re-running the backfill is safe but not free.** Items whose notes are already indexed come back with an unchanged content hash and are dropped before embedding or writing, but they are still extracted first.
 - **Resuming an interrupted backfill re-lists items the run had already reached.** The resume path rebuilds candidates from the same selection, and "already backfilled" is not one of its rules, so those items pay for a second extraction and are then dropped by the same unchanged-hash guard. Nothing is re-embedded or re-written.
 
+### Partial Writes: Failed Chunks Never Count as Indexed
+
+Until 1.23.0 an item with a chunk that failed to embed was written with the chunks that did embed and an `item_models` row carrying the content hash of the **full** extracted text (#53). Every later run then skipped it: bulk indexing because the item was present, auto-index because the hash matched. The missing passages were never retried and nothing showed it.
+
+`embedChunks()` now reports failures per item (`failedItemIds`, from the `${itemId}_${chunkIndex}` chunk id; an empty pipeline result counts as a failure, it used to drop the chunk silently), and the three write paths (bulk `indexItems`, auto-index `indexItemsSilent`, model switch `reindexForActiveModel`) build their rows through one function, `buildBatchWrite()`, which applies `planBatchWrites()` from `src/core/index-integrity.ts`:
+
+| Item | Chunks written | `item_models` row |
+|------|----------------|-------------------|
+| No failed chunk | all | written |
+| Failed chunk, first time under this model | the ones that embedded, replacing any from an earlier attempt | **none**: the item still counts as not indexed, so the next run retries it |
+| Failed chunk, already indexed under this model | **none**: its old chunks stay | **unchanged**: the old hash makes the next edit or repair retry it |
+
+The last row means a failed re-index never leaves an item worse than it was before the run. `putBatch(…, { skipItemModelsFor })` is the store side: those items get their chunks without an `item_models` upsert.
+
+### Index Repair (Verify and Repair Index)
+
+Three problems shared one cause, that an indexed item is never looked at again unless its text changes: partial writes from before the rule above (#53), note chunks written before schema v10 with `note_key IS NULL` (#52), and items chunked before the references fix (#68). One pass covers all three, because the content hash is computed from the chunk texts and embedding reuse matches stored chunk text exactly: re-extracting an item and comparing it with what is stored finds every case, and rewriting it re-embeds only chunk text that is new.
+
+```
+runIndexRepair({ modelId })                       (src/index.ts)
+        │   stops at once, and between items, if getActiveModelId() !== modelId
+        ▼
+listIndexedIdentities(modelId)                     every item with an item_models row,
+        │                                          any library, whatever indexScope says now
+        ▼
+per item:
+  missing / trashed ─────────────────────────────► skipped, counted
+  getItemChunkProfile()  hash, chunk count by text_source, note chunks without note_key
+        │
+        ├── full mode, a PDF or snapshot file not on this computer ──► kept as is
+        │
+        ▼
+  extract the way it was indexed:
+    mode  = 'full' if it has content/methods/findings chunks, else 'abstract'
+    notes = only if it already has note chunks (ChunkOptions.includeNotes)
+    chunk size and cap from the current preferences
+        │
+        ├── full mode, no document text, item has a PDF ───► kept as is (PDF unreadable)
+        │
+        ▼
+  repairReasons(profile, extracted)
+        ├── []  ───────────────────────────────────► untouched: no write, no indexed_at bump
+        └── content-changed | chunk-count-differs | note-links-missing
+                │
+                ▼
+        embedChunksWithReuse → buildBatchWrite → putBatch(replaceItems)
+```
+
+The file check comes before extraction because extraction does not fail on a missing PDF. `getFullTextByPage()` gets nothing from `PDFWorker`, and the fallback `getFullText()` reads `attachment.attachmentText`, which for a PDF returns Zotero's full-text cache whether or not the file exists. The item would be rewritten from that text with estimated page numbers and different chunk boundaries, and recorded as current. A missing snapshot gives no text at all, so the item would drop to its summary chunk and the next repair would infer abstract mode for it. `keepExistingWhenFileMissing()` keeps any Full Document item with a PDF or snapshot attachment whose `fileExists()` is false.
+
+Auto-index batches that arrive while the pass (or any other run) holds the indexer are not dropped: `indexItemsSilent()` adds them to a deferred set, and the `finally` of every run hands them back to auto-indexing once the indexer is free.
+
+The pass is conservative by design: it repairs what is in the index and never resyncs it to today's preferences. Following the current `indexingMode` would strip the full text of every item if the setting had moved to Abstract, and following `indexNotes` would delete note chunks; a deliberate resync is clearing and re-indexing. Adding notes to items without them stays the job of the notes backfill.
+
+Delivery: a `BulkScope` variant `{ type: 'repair'; modelId }` is persisted for runs of 25 items or more, so a crash offers to resume (the resumed run re-checks every item; unchanged ones cost an extraction and no write). Two prefs, `zotseek.repair.done` and `zotseek.repair.offered`, hold JSON maps `modelId → REPAIR_VERSION`. After startup, once crash resume has settled, `maybeOfferRepair()` asks once per model; a model with nothing indexed is marked done without asking, and so is a model that `reindexForActiveModel` built from nothing. A completed pass records `done`; a cancelled one does not. Bumping `REPAIR_VERSION` offers the pass again to everyone.
+
+**Cost, measured.** On 2026-12-01 the pass ran over the maintainer's library: 2,601 items under `nomic-embed-text-v1.5`, 2,041 of them in Full Document mode, indexed with 1.22.x. It took 6,222 s (1 h 44 min) on a 14-thread Apple Silicon Mac.
+
+| | Result |
+|---|---|
+| Items checked | 2,598 (3 deleted since indexing) |
+| Repaired | 2,150: content changed 2,018, chunk count differs 1,825, note links missing 289 (an item can have several reasons) |
+| Untouched | 448 |
+| Passages embedded / reused | 23,305 / 124,755 |
+| Note chunks without `note_key` | 289 before, 0 after |
+| Chunks under the model | 146,793 before, 149,904 after |
+| Kept (PDF unreachable), unreadable, to retry | 0, 0, 0 |
+
+The design expected 15 to 60 minutes, with re-extraction (about 0.3 s per PDF of up to 40 pages) as the main cost. The pass took about 3 s per Full Document item, so the rest goes to re-embedding and writing. Chunks pack paragraphs up to `maxTokens`, so a paragraph the #68 chunker keeps or drops moves the boundary of every later chunk of the item, and reuse matches stored chunks by exact text: a chunk whose boundaries moved is embedded again even when most of its text is unchanged. `estimateRepairMinutes()` uses 3 s per Full Document item and 0.2 s per other item, and the dialogs say a slower computer takes longer. A chunker whose boundaries did not cascade would make future extractor fixes much cheaper to deliver.
+
 ---
 
 ## Section-Aware Chunking
@@ -876,42 +948,43 @@ The search still works perfectly with `content` chunks - you just won't know whi
 
 ### References Filtering
 
-The chunker automatically detects and excludes bibliography sections to keep search results focused on actual content:
+Full Document mode keeps reference lists out of the index without cutting the document at them (`src/utils/references.ts`, issue #68).
+
+**Why the header is found on raw lines.** Zotero's PDFWorker returns each page with one paragraph per line, separated by a single newline, never a blank line. `extractParagraphsFromPage` therefore merges every line that does not end a sentence into the next one, which glues a short "References" line to the back matter before it ("Conflicts of Interest: none declared References Smith J…") and to the first entries after it. Measured on 30 real PDFs, a header test on the merged paragraph matched in 0 of the 24 papers that have a references line. The header is detected on the page's raw lines instead, and located again inside the merged paragraph by the raw line that precedes it.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│                    REFERENCES FILTERING                              │
+│                    REFERENCES REGION                                 │
 ├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  PDF TEXT PROCESSING:                                                │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ Page 1: Abstract...                    ✓ INDEXED            │   │
-│  │ Page 2: Introduction...                ✓ INDEXED            │   │
-│  │ Page 3: Methods...                     ✓ INDEXED            │   │
-│  │ Page 4: Results...                     ✓ INDEXED            │   │
-│  │ Page 5: Discussion...                  ✓ INDEXED            │   │
-│  │ Page 6: Conclusion...                  ✓ INDEXED            │   │
-│  │ Page 7: References                     ✗ HEADER DETECTED    │   │
-│  │         [1] Smith, J. (2021)...        ✗ SKIPPED            │   │
-│  │         [2] Jones, A. (2020)...        ✗ SKIPPED            │   │
-│  │ Page 8: More references...             ✗ SKIPPED            │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│                                                                      │
-│  DETECTION PATTERNS:                                                 │
-│  ├── Headers: "References", "Bibliography", "Works Cited",          │
-│  │            "Literature Cited", "Citations"                        │
-│  │                                                                   │
-│  └── Citation entries (fallback if header missed):                  │
-│      ├── [1], [2], [3]...         (numbered style)                  │
-│      ├── 1. Author...              (numbered list)                  │
-│      ├── Smith, J. A. (2021).     (APA style)                       │
-│      ├── doi: 10.1234/...         (DOI pattern)                     │
-│      └── pp. 123-456, Vol. 12     (publication details)             │
-│                                                                      │
+│  Page 1-6: Abstract ... Conclusion             ✓ INDEXED             │
+│            (rule outside the region: only numbered entries with      │
+│             an author and a year are skipped)                        │
+│  Page 7:   Discussion paragraph                ✓ INDEXED             │
+│            "Conflicts of Interest: none"       split off, kept       │
+│            References                          ← region starts here  │
+│            Smith J, Jones A (2021) ...         ✗ SKIPPED             │
+│  Page 8:   More entries                        ✗ SKIPPED             │
+│  Page 9:   Appendix A. Interview protocol...   ✓ INDEXED             │
+│            (rule inside the region: only reference blocks are        │
+│             skipped, everything else stays)                          │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-Once a references header is detected, all remaining pages are skipped. Individual citation entries are also detected as a fallback in case the header was missed.
+- **Headers**: References, Reference, References and Notes, Bibliography, Works Cited, Literature Cited, Références, Bibliographie, Referências, Bibliografia, Referencias, Bibliografía, Literatur, Literaturverzeichnis; optionally numbered ("7. References") or followed by a colon.
+- **No cutoff**: from the header on, the rest of the document is the references region, but every page is still read. Appendices, author notes and later chapters (books with references per chapter) are indexed.
+- **Inside the region** a paragraph is skipped when it starts with an author entry and has a year in its first 300 characters, or when it is dense with reference signals: at least 2, and at least one per 60 characters. Signals are years, `volume:pages`, DOIs and author names in the three orders styles use ("Smith, J. A.", "Hotez PJ,", "S. E. Shladover"). A paragraph with a single citation stays, so prose after a contents line that happens to read "References" survives.
+- **Outside the region** only a numbered entry ("[12] Smith, J.", "3. Hotez PJ,") with a year in its first 300 characters is skipped. That catches reference lists printed without a header while leaving numbered lists and sentences such as "Smith, J. A. (2021) showed…" in the index.
+- **Segmentation is untouched**: only the paragraph holding the header is split; every other paragraph keeps its exact text. The content hash (computed from chunk text) and [embedding reuse](#embedding-reuse-on-re-index) depend on that, so re-extracting an item re-embeds only the text the filter now keeps or drops.
+
+Measured against the previous filter on 100 random PDFs that were not used for tuning:
+
+| | Before | After |
+|---|---|---|
+| Body text skipped (pages 2 up to the references) | 5.5% | 0.3% |
+| Text after the header indexed, articles (includes appendices and bios) | 39.6% | 25.6% |
+| Papers at the 100-chunk cap | 33 | 29 |
+
+Before this, a references header was only recognised when it happened to stand alone (blank-line text or a header that ended its page), and then every later page was skipped; citation patterns such as `(2021).`, `Vol. 12` or `doi:` ran on every paragraph and dropped whole merged paragraphs of body text for a single hit.
 
 ### Performance-Optimized Chunking
 

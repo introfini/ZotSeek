@@ -34,6 +34,13 @@ import { itemTreeIndexColumn } from './ui/item-tree-column';
 import { preferencesManager } from './ui/preferences';
 import { identityFromItem, libraryKeyFromLocalID, localItemIDFromIdentity } from './core/identity-resolver';
 import { getActiveModelId } from './core/model-registry';
+import {
+  itemIdFromChunkId, planBatchWrites, DOCUMENT_TEXT_SOURCES, canRunRepair, inferIndexedMode,
+  shouldIncludeNotes, repairReasons, keepExistingOnEmptyFullExtraction, keepExistingWhenFileMissing, emptyRepairSummary,
+  RepairSummary, parseVersionMap, recordRepairOutcome, estimateRepairMinutes,
+  decideRepairOffer, REPAIR_VERSION, repairDurationArgs,
+} from './core/index-integrity';
+import { getChunkOptionsFromPrefs } from './utils/chunker';
 import { splitReusable, ReuseCandidate, StoredEmbeddings } from './core/embedding-reuse';
 import { initServerManager, shutdownServerManager } from './server/server-manager';
 import { registerModelsResourceSubstitution, verifyModelsResourceSubstitution } from './core/model-download';
@@ -60,6 +67,9 @@ import './dev/suites/task-42b-server-registry';
 import './dev/suites/task-42c-server-client';
 import './dev/suites/task-47-z10-db-hooks';
 import './dev/suites/task-44-hybrid-backfill';
+import './dev/suites/task-53-store';
+import './dev/suites/task-53-partial-write';
+import './dev/suites/task-53-repair';
 import { collectCollectionItems } from './utils/collection-items';
 import { collectNoteBackfillItems, NoteBackfillDeps } from './utils/note-backfill';
 import { identityFromNotifierData } from './core/notifier-identity';
@@ -84,7 +94,10 @@ type BulkScope =
   // are resolved from zotseek.indexScope when the run starts and travel with
   // the marker, so a resumed run covers the libraries it began with even if
   // the preference changed in between.
-  | { type: 'notes-backfill'; libraryIds: number[] };
+  | { type: 'notes-backfill'; libraryIds: number[] }
+  // Verify and Repair Index for one model. Candidates are re-listed from the
+  // store on resume; the run stops if the active model is no longer this one.
+  | { type: 'repair'; modelId: string };
 
 interface PluginInfo {
   id: string;
@@ -162,7 +175,12 @@ interface ChunkForEmbedding { id: string; text: string; title: string; }
 interface EmbedChunksResult {
   embeddings: Map<string, { embedding: number[]; modelId: string }>;
   failedChunks: number;
+  /** Titles, for the progress popup and the log. */
   failedItems: Set<string>;
+  /** Items with at least one failed chunk (#53): never recorded as indexed. */
+  failedItemIds: Set<number>;
+  /** Chunks taken from the store instead of embedded (embedChunksWithReuse only). */
+  reused: number;
 }
 
 // One HTTP request carries up to this many chunks on the server runtime.
@@ -191,6 +209,7 @@ async function embedChunks(
   const embeddings = new Map<string, { embedding: number[]; modelId: string }>();
   let failedChunks = 0;
   const failedItems = new Set<string>();
+  const failedItemIds = new Set<number>();
 
   if (embeddingPipeline.isServerBacked()) {
     const modelId = getActiveModelId();
@@ -200,24 +219,31 @@ async function embedChunks(
       group.forEach((c, j) => embeddings.set(c.id, { embedding: vectors[j], modelId }));
       await onProgress(Math.min(i + group.length, chunks.length));
     }
-    return { embeddings, failedChunks, failedItems };
+    return { embeddings, failedChunks, failedItems, failedItemIds, reused: 0 };
   }
+
+  // An empty result is a failure like a thrown one: before #53 it dropped the
+  // chunk silently while the item was still recorded as fully indexed.
+  const embedOnce = async (text: string) => {
+    const result = await embeddingPipeline.embed(text);
+    if (!result) throw new Error('the pipeline returned no embedding');
+    return result;
+  };
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
     try {
-      const result = await embeddingPipeline.embed(chunk.text);
-      if (result) embeddings.set(chunk.id, result);
+      embeddings.set(chunk.id, await embedOnce(chunk.text));
     } catch (embedException: any) {
       // Retry once before giving up on this chunk
       try {
         Zotero.debug(`[ZotSeek] Embedding failed for chunk ${chunk.id} ("${chunk.title}"), retrying: ${embedException?.message || embedException}`);
         await new Promise(resolve => setTimeout(resolve, 500));
-        const retryResult = await embeddingPipeline.embed(chunk.text);
-        if (retryResult) embeddings.set(chunk.id, retryResult);
+        embeddings.set(chunk.id, await embedOnce(chunk.text));
       } catch {
         failedChunks++;
         failedItems.add(chunk.title);
+        failedItemIds.add(itemIdFromChunkId(chunk.id));
         Zotero.debug(`[ZotSeek] Skipping chunk ${chunk.id} ("${chunk.title}") after retry failure: ${embedException?.message || embedException}`);
       }
     }
@@ -227,7 +253,7 @@ async function embedChunks(
       await new Promise(resolve => setTimeout(resolve, 0));
     }
   }
-  return { embeddings, failedChunks, failedItems };
+  return { embeddings, failedChunks, failedItems, failedItemIds, reused: 0 };
 }
 
 /**
@@ -292,6 +318,7 @@ async function embedChunksWithReuse(
   for (const [key, value] of reused) {
     result.embeddings.set(key, value);
   }
+  result.reused = reused.size;
   // A fully reused batch never enters embedChunks' loop, so onProgress — where
   // the callers put their pause and cancel checks — would never fire and Cancel
   // would do nothing for that batch. Report completion once, unconditionally.
@@ -299,12 +326,102 @@ async function embedChunksWithReuse(
   return result;
 }
 
+interface BatchWrite {
+  embeddings: PaperEmbedding[];
+  /** `${libraryKey}|${itemKey}` of items written without an item_models row. */
+  skipItemModelsFor: Set<string>;
+  /** Already-indexed items with a failed chunk: nothing written, old chunks kept. */
+  keptOldItemIds: Set<number>;
+  /** Items written with their item_models row, i.e. now counted as indexed. */
+  recordedItemIds: number[];
+}
+
 /**
- * Chunk types that carry document body text, as opposed to the title/abstract
- * summary chunk or a child note. 'fulltext' is not produced by the current
- * chunker but is a stored text_source value, so it is listed for safety.
+ * Turn an embedded batch into the rows to write, applying the #53 rule from
+ * planBatchWrites: an item with a failed chunk is never recorded as indexed.
+ * Shared by the three write paths so the rule cannot drift between them.
+ *
+ * @param options.knownUnindexed The caller knows none of these items has an
+ *   item_models row for the active model (bulk indexing, model switch), so
+ *   the per-item lookup for failed items is skipped.
  */
-const DOCUMENT_CHUNK_TYPES = new Set<string>(['methods', 'findings', 'content', 'fulltext']);
+async function buildBatchWrite(
+  store: IVectorStore,
+  extracted: ExtractedChunks[],
+  result: EmbedChunksResult,
+  logger: { warn(...args: any[]): void },
+  logTag: string,
+  options: { knownUnindexed?: boolean } = {},
+): Promise<BatchWrite> {
+  const libraryKeys = new Map<number, string>();
+  for (const e of extracted) {
+    const libraryKey = libraryKeyFromLocalID(e.libraryId);
+    if (libraryKey) {
+      libraryKeys.set(e.itemId, libraryKey);
+    } else {
+      logger.warn(`[${logTag}] Cannot resolve libraryKey for item ${e.itemId} (libraryId=${e.libraryId}); skipping`);
+    }
+  }
+
+  const alreadyIndexedIds = new Set<number>();
+  if (!options.knownUnindexed) {
+    for (const e of extracted) {
+      const libraryKey = libraryKeys.get(e.itemId);
+      if (!libraryKey || !result.failedItemIds.has(e.itemId)) continue;
+      if (await store.isIndexedByIdentity(libraryKey, e.itemKey)) alreadyIndexedIds.add(e.itemId);
+    }
+  }
+
+  const plan = planBatchWrites({
+    items: extracted.map(e => ({ itemId: e.itemId, chunkIds: e.chunks.map(c => `${e.itemId}_${c.index}`) })),
+    embedded: new Set(result.embeddings.keys()),
+    failedItemIds: result.failedItemIds,
+    alreadyIndexedIds,
+  });
+
+  const out: BatchWrite = { embeddings: [], skipItemModelsFor: new Set(), keptOldItemIds: plan.keptOldItemIds, recordedItemIds: [] };
+  for (const e of extracted) {
+    const libraryKey = libraryKeys.get(e.itemId);
+    if (!libraryKey || plan.keptOldItemIds.has(e.itemId)) continue;
+    if (plan.skipItemModelsFor.has(e.itemId)) {
+      out.skipItemModelsFor.add(`${libraryKey}|${e.itemKey}`);
+    } else {
+      out.recordedItemIds.push(e.itemId);
+    }
+    for (const chunk of e.chunks) {
+      const id = `${e.itemId}_${chunk.index}`;
+      const embedded = result.embeddings.get(id);
+      if (!embedded || !plan.writeChunkIds.has(id)) continue;
+      out.embeddings.push({
+        itemId: e.itemId,
+        chunkIndex: chunk.index,
+        libraryKey,
+        itemKey: e.itemKey,
+        libraryId: e.libraryId,
+        title: e.title,
+        abstract: e.abstract || undefined,
+        chunkText: chunk.text,
+        textSource: chunk.type,
+        embedding: embedded.embedding,
+        modelId: embedded.modelId,
+        indexedAt: new Date().toISOString(),
+        contentHash: e.contentHash,
+        pageNumber: chunk.pageNumber,
+        paragraphIndex: chunk.paragraphIndex,
+        noteKey: chunk.noteKey,
+        startChar: chunk.startChar,
+        endChar: chunk.endChar,
+        wasTruncated: e.wasTruncated,
+        pagesIndexed: e.pagesIndexed,
+        pagesTotal: e.pagesTotal,
+      });
+    }
+  }
+  return out;
+}
+
+/** Chunk types that carry document body text (one definition, in index-integrity). */
+const DOCUMENT_CHUNK_TYPES = DOCUMENT_TEXT_SOURCES;
 
 /**
  * Whether the item has a PDF attachment registered in Zotero, regardless of
@@ -312,6 +429,53 @@ const DOCUMENT_CHUNK_TYPES = new Set<string>(['methods', 'findings', 'content', 
  * the case this is used to detect, so file existence is deliberately not part
  * of the test.
  */
+/**
+ * Whether the file of each PDF or snapshot attachment of the item is on this
+ * computer, one entry per attachment. Linked URLs have no file and are left
+ * out; an attachment whose check fails counts as missing.
+ */
+async function documentFilesPresent(item: any): Promise<boolean[]> {
+  const present: boolean[] = [];
+  for (const attId of (item?.getAttachments?.() || []) as number[]) {
+    const att = await Zotero.Items.getAsync(attId);
+    if (!att || !att.isAttachment?.()) continue;
+    if (!(att.isPDFAttachment() || att.isSnapshotAttachment())) continue;
+    if (att.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) continue;
+    try {
+      present.push(!!(await att.fileExists()));
+    } catch {
+      present.push(false);
+    }
+  }
+  return present;
+}
+
+/**
+ * Auto-index batches that arrive while another run holds the indexer. The
+ * auto-index queue has already let go of them, and a repair can run for
+ * hours, so they wait here and are indexed when that run ends.
+ */
+const deferredAutoIndexIds = new Set<number>();
+
+/**
+ * Index the deferred batch now that the indexer is free. Called from the
+ * finally of every run; the timeout lets that finally return first. Items
+ * trashed or erased meanwhile are dropped. Module-level (pitfall #6).
+ */
+function flushDeferredAutoIndex(index: (items: any[]) => Promise<void>): void {
+  if (deferredAutoIndexIds.size === 0) return;
+  const ids = [...deferredAutoIndexIds];
+  deferredAutoIndexIds.clear();
+  setTimeout(() => {
+    Zotero.Items.getAsync(ids)
+      .then((items: any[]) => {
+        const valid = items.filter((i: any) => i && !i.deleted && !i.isNote() && !i.isAttachment());
+        return valid.length > 0 ? index(valid) : undefined;
+      })
+      .catch((e: any) => Zotero.debug(`[ZotSeek] Deferred auto-index failed: ${e?.message || e}`));
+  }, 0);
+}
+
 async function hasPDFAttachment(item: any): Promise<boolean> {
   try {
     const attachmentIDs: number[] = item?.getAttachments?.() || [];
@@ -414,6 +578,256 @@ async function filterReindexTargets(
   }
 
   return keep;
+}
+
+
+const REPAIR_PENDING_PREF = 'zotseek.bulkIndex.pendingScope';
+const REPAIR_DONE_PREF = 'zotseek.repair.done';
+const REPAIR_OFFERED_PREF = 'zotseek.repair.offered';
+const REPAIR_BATCH_SIZE = 10;
+const REPAIR_RESUME_THRESHOLD = 25;
+
+interface RepairContext {
+  store: IVectorStore;
+  logger: { info(...a: any[]): void; warn(...a: any[]): void; debug(...a: any[]): void };
+  modelId: string;
+  /** Candidates; null entries count as vanished. Omitted: every indexed item. */
+  items?: any[];
+  progress?: StableProgressWindow;
+}
+
+/** Thrown from progress callbacks to stop a repair; never escapes runIndexRepair. */
+class RepairStopped extends Error {}
+
+/**
+ * Verify and Repair Index: re-extract every item indexed under the model the
+ * way it was indexed (its own mode, its notes only if it already has note
+ * chunks, current chunk size and cap) and rewrite only the items whose stored
+ * chunks no longer match: changed text (#68), missing chunks (#53), note chunks
+ * without a note_key (#52). Unchanged items are never written. Rewrites go
+ * through embedding reuse, so only text that is new is embedded.
+ *
+ * Module-level (pitfall #6), and reached from the self-test through
+ * Zotero.ZotSeek._runIndexRepair.
+ *
+ * Returns completed: false when cancelled or when the active model is not the
+ * one the run is for; the caller records the model as done only on completion.
+ */
+async function runIndexRepair(ctx: RepairContext): Promise<{ summary: RepairSummary; completed: boolean }> {
+  const { store, logger, modelId, progress } = ctx;
+  const summary = emptyRepairSummary();
+  if (!canRunRepair(modelId, getActiveModelId())) {
+    logger.warn(`Repair for ${modelId} not started: the active model is ${getActiveModelId()}`);
+    return { summary, completed: false };
+  }
+
+  let items: any[];
+  if (ctx.items) {
+    items = ctx.items;
+  } else {
+    const identities = await store.listIndexedIdentities(modelId);
+    items = identities.map((identity) => {
+      const id = localItemIDFromIdentity(identity);
+      return id != null ? Zotero.Items.get(id) || null : null;
+    });
+  }
+
+  const persistMarker = !ctx.items && items.length >= REPAIR_RESUME_THRESHOLD;
+  if (persistMarker) {
+    try {
+      Zotero.Prefs.set(REPAIR_PENDING_PREF, JSON.stringify({ type: 'repair', modelId } as BulkScope), true);
+    } catch (e: any) {
+      logger.debug(`Could not persist repair resume scope: ${e?.message || e}`);
+    }
+  }
+  const clearMarker = () => {
+    if (!persistMarker) return;
+    try { Zotero.Prefs.clear(REPAIR_PENDING_PREF, true); } catch { /* ignore */ }
+  };
+
+  const checkpoint = async () => {
+    if (progress) {
+      await progress.waitIfPaused();
+      if (progress.isCancelled()) throw new RepairStopped('Cancelled by user');
+    }
+    if (!canRunRepair(modelId, getActiveModelId())) {
+      throw new RepairStopped(`the active model changed to ${getActiveModelId()}`);
+    }
+  };
+
+  try {
+    for (let start = 0; start < items.length; start += REPAIR_BATCH_SIZE) {
+      const batch = items.slice(start, start + REPAIR_BATCH_SIZE);
+      const toRewrite: ExtractedChunks[] = [];
+      const reasonsByItem = new Map<number, ReturnType<typeof repairReasons>>();
+
+      for (let k = 0; k < batch.length; k++) {
+        await checkpoint();
+        const item = batch[k];
+        progress?.updateProgressWithETA(
+          getString('repair-checking', { current: start + k + 1, total: items.length }),
+          start + k, items.length
+        );
+        if (!item || item.deleted) {
+          summary.skippedMissing++;
+          continue;
+        }
+        if (hasExcludeTag(item)) continue;
+        const identity = identityFromItem(item);
+        const profile = identity
+          ? await store.getItemChunkProfile(identity.libraryKey, identity.itemKey, modelId)
+          : null;
+        if (!profile) {
+          summary.skippedMissing++;
+          continue;
+        }
+        summary.checked++;
+
+        const mode = inferIndexedMode(profile);
+        if (mode === 'full' && keepExistingWhenFileMissing(mode, await documentFilesPresent(item))) {
+          summary.keptUnreachable++;
+          logger.warn(`Repair: kept item ${item.key} as is, a PDF or snapshot file is not on this computer`);
+          continue;
+        }
+        const extracted = await textExtractor.extractChunksFromItem(item, mode, {
+          ...getChunkOptionsFromPrefs(Zotero),
+          includeNotes: shouldIncludeNotes(profile),
+        });
+        if (!extracted) {
+          summary.skippedUnreadable++;
+          continue;
+        }
+        const hasDocument = extracted.chunks.some((c) => DOCUMENT_TEXT_SOURCES.has(c.type));
+        if (mode === 'full' && !hasDocument
+            && keepExistingOnEmptyFullExtraction(mode, hasDocument, await hasPDFAttachment(item))) {
+          summary.keptUnreachable++;
+          logger.warn(`Repair: kept "${extracted.title}" as is, its PDF gave no text (unreachable?)`);
+          continue;
+        }
+
+        const reasons = repairReasons(profile, { contentHash: extracted.contentHash, chunkCount: extracted.chunks.length });
+        if (reasons.length === 0) {
+          summary.untouched++;
+          continue;
+        }
+        logger.debug(`Repair: "${extracted.title}" needs ${reasons.join(', ')}`);
+        reasonsByItem.set(extracted.itemId, reasons);
+        toRewrite.push(extracted);
+      }
+
+      if (toRewrite.length === 0) continue;
+
+      const chunks: ChunkForEmbedding[] = [];
+      for (const e of toRewrite) {
+        for (const c of e.chunks) chunks.push({ id: `${e.itemId}_${c.index}`, text: c.text, title: e.title });
+      }
+      const embedded = await embedChunksWithReuse(store, toRewrite, chunks, async () => { await checkpoint(); });
+      summary.chunksReused += embedded.reused;
+      summary.chunksEmbedded += embedded.embeddings.size - embedded.reused;
+
+      const write = await buildBatchWrite(store, toRewrite, embedded, logger, 'repair');
+      await store.putBatch(write.embeddings, { replaceItems: true, skipItemModelsFor: write.skipItemModelsFor });
+      itemTreeIndexColumn.invalidate(toRewrite.map((e) => e.itemId));
+
+      summary.retryLater += write.keptOldItemIds.size + write.skipItemModelsFor.size;
+      for (const itemId of write.recordedItemIds) {
+        summary.repaired++;
+        for (const reason of reasonsByItem.get(itemId) || []) summary.reasons[reason]++;
+      }
+    }
+  } catch (e: any) {
+    if (e instanceof RepairStopped) {
+      logger.info(`Repair stopped: ${e.message}`);
+      // An explicit stop is the user's choice (or a model switch): no resume prompt.
+      clearMarker();
+      return { summary, completed: false };
+    }
+    // Anything else leaves the marker, so the next start can offer to resume.
+    throw e;
+  }
+
+  clearMarker();
+  logger.info(
+    `Repair of ${modelId}: ${summary.checked} checked, ${summary.repaired} repaired ` +
+    `(${JSON.stringify(summary.reasons)}), ${summary.untouched} untouched, ` +
+    `${summary.chunksEmbedded} embedded, ${summary.chunksReused} reused, ` +
+    `${summary.skippedMissing} missing, ${summary.skippedUnreadable} unreadable, ` +
+    `${summary.keptUnreachable} kept (PDF unreachable), ${summary.retryLater} to retry`
+  );
+  return { summary, completed: true };
+}
+
+/** Record a finished repair for the model, so it is neither offered nor needed again. */
+function recordRepairDone(modelId: string, completed: boolean): void {
+  if (!completed) return;
+  try {
+    const done = parseVersionMap(Zotero.Prefs.get(REPAIR_DONE_PREF, true));
+    Zotero.Prefs.set(REPAIR_DONE_PREF, JSON.stringify(recordRepairOutcome(done, modelId, completed)), true);
+  } catch (e: any) {
+    Zotero.debug(`[ZotSeek] Could not record the repair outcome: ${e?.message || e}`);
+  }
+}
+
+/** Ask "Check now" / "Later"; true means Check now. */
+function confirmRepairOffer(title: string, message: string): boolean {
+  const ps = Services.prompt;
+  const flags = ps.BUTTON_POS_0 * ps.BUTTON_TITLE_IS_STRING
+    + ps.BUTTON_POS_1 * ps.BUTTON_TITLE_IS_STRING
+    + ps.BUTTON_POS_0_DEFAULT;
+  const button = ps.confirmEx(
+    Zotero.getMainWindow(), title, message, flags,
+    getString('repair-offer-checkNow'), getString('repair-offer-later'), null, null, {}
+  );
+  return button === 0;
+}
+
+/** Estimated duration of a repair of the model, as dialog arguments. */
+async function repairEstimateArgs(
+  store: Pick<IVectorStore, 'countIndexedItemsWithDocumentText'>,
+  modelId: string,
+  indexedCount: number,
+): Promise<{ minutes: number; hours: number }> {
+  const fullText = await store.countIndexedItemsWithDocumentText(modelId);
+  return repairDurationArgs(estimateRepairMinutes({ fullText, other: Math.max(0, indexedCount - fullText) }));
+}
+
+/**
+ * Offer the repair once per model after updating (delivery C in the spec).
+ *
+ * - The model was already offered this repair version, or repaired: nothing.
+ * - Nothing is indexed under the model: it is built entirely by this version
+ *   and never needs the repair, so it is marked done without asking.
+ * - An indexing run is active: nothing, and nothing recorded, so the next
+ *   start asks instead.
+ * - Otherwise one dialog. Either answer records the offer; "Check now" starts
+ *   the repair, "Later" leaves it to the menu.
+ *
+ * Module-level (pitfall #6); the confirm is injectable for the self-test.
+ */
+async function maybeOfferRepair(
+  plugin: { isIndexing(): boolean; runRepair(): Promise<void> },
+  store: Pick<IVectorStore, 'countIndexedItems' | 'countIndexedItemsWithDocumentText'>,
+  confirm: (title: string, message: string) => boolean = confirmRepairOffer,
+): Promise<'offered' | 'marked-done' | 'nothing'> {
+  const modelId = getActiveModelId();
+  const done = parseVersionMap(Zotero.Prefs.get(REPAIR_DONE_PREF, true));
+  const offered = parseVersionMap(Zotero.Prefs.get(REPAIR_OFFERED_PREF, true));
+  const indexedCount = await store.countIndexedItems(modelId);
+  const decision = decideRepairOffer({ done, offered, modelId, indexedCount });
+
+  if (decision === 'mark-done') {
+    recordRepairDone(modelId, true);
+    return 'marked-done';
+  }
+  if (decision === 'nothing' || plugin.isIndexing()) return 'nothing';
+
+  Zotero.Prefs.set(REPAIR_OFFERED_PREF, JSON.stringify({ ...offered, [modelId]: REPAIR_VERSION }), true);
+  const checkNow = confirm(
+    getString('repair-offer-title'),
+    getString('repair-offer-message', { count: indexedCount, ...(await repairEstimateArgs(store, modelId, indexedCount)) })
+  );
+  if (checkNow) await plugin.runRepair();
+  return 'offered';
 }
 
 /**
@@ -598,8 +1012,13 @@ class ZotSeekPlugin {
     // If a previous bulk indexing run was interrupted (cancel, crash, sleep,
     // plugin reload), offer to resume. Runs after auto-index manager so its
     // state is settled. Non-blocking — failure here doesn't fail startup.
+    // Then, once that has settled and no run is pending, offer the index
+    // repair once per model (#53, #52, #68).
     this.checkAndOfferResume().catch((e: any) => {
       this.logger.debug(`checkAndOfferResume failed: ${e?.message || e}`);
+    }).then(() => this.offerRepairAtStartup()).catch((e: any) => {
+      this.lastRepairOffer = `failed: ${e?.message || e}`;
+      this.logger.debug(`Repair offer failed: ${e?.message || e}`);
     });
 
     // Piggyback on Zotero's idle database maintenance to compact our own
@@ -771,6 +1190,37 @@ class ZotSeekPlugin {
     } catch {
       // Corrupt pref — clear it and move on
       try { Z.Prefs.clear(PENDING_PREF, true); } catch { /* ignore */ }
+      return;
+    }
+
+    // A repair re-checks every indexed item; which ones the interrupted run
+    // reached is not recorded, and re-checking an unchanged item costs an
+    // extraction but no write.
+    if (scope.type === 'repair') {
+      const clear = () => { try { Z.Prefs.clear(PENDING_PREF, true); } catch { /* ignore */ } };
+      if (!canRunRepair(scope.modelId, getActiveModelId())) {
+        this.logger.info(`Repair resume marker for ${scope.modelId} dropped: the active model is ${getActiveModelId()}`);
+        clear();
+        return;
+      }
+      await this.ensureStoreReady();
+      if (!this.vectorStore) return;
+      const count = await this.vectorStore.countIndexedItems(scope.modelId);
+      if (count === 0) {
+        clear();
+        return;
+      }
+      const proceed = Services.prompt.confirm(
+        Z.getMainWindow(),
+        getString('repair-title'),
+        getString('repair-resumeMessage', { count })
+      );
+      if (!proceed) {
+        clear();
+        this.logger.info('User declined to resume the repair — clearing marker');
+        return;
+      }
+      await this.runRepairWithProgress(scope.modelId);
       return;
     }
 
@@ -1169,6 +1619,12 @@ class ZotSeekPlugin {
     backfillNotesItem.setAttribute('label', getString('menu-backfillNotes'));
     backfillNotesItem.addEventListener('command', () => this.onBackfillNotes());
 
+    // Create "Verify and Repair Index" menu item
+    const repairIndexItem = doc.createXULElement('menuitem');
+    repairIndexItem.id = 'zotseek-repair-index';
+    repairIndexItem.setAttribute('label', getString('menu-repairIndex'));
+    repairIndexItem.addEventListener('command', () => this.onRepairIndex());
+
     const submenuSeparator2 = doc.createXULElement('menuseparator');
     submenuSeparator2.id = 'zotseek-submenu-separator-2';
 
@@ -1184,6 +1640,7 @@ class ZotSeekPlugin {
     submenuPopup.appendChild(indexCollectionItem);
     submenuPopup.appendChild(indexLibraryItem);
     submenuPopup.appendChild(backfillNotesItem);
+    submenuPopup.appendChild(repairIndexItem);
     submenuPopup.appendChild(submenuSeparator2);
     submenuPopup.appendChild(removeFromIndexItem);
 
@@ -1694,6 +2151,136 @@ class ZotSeekPlugin {
     await this.indexItems(candidates, { type: 'notes-backfill', libraryIds });
   }
 
+  /**
+   * Verify and Repair Index (menu): confirm, then check every item indexed
+   * with the active model and rewrite the ones that no longer match.
+   */
+  public async onRepairIndex(): Promise<void> {
+    if (this.indexing) {
+      this.showAlert(getString('indexing-alreadyInProgress'));
+      return;
+    }
+    const Z = getZotero();
+    if (!Z) return;
+    await this.ensureStoreReady();
+    if (!this.vectorStore) return;
+
+    const modelId = getActiveModelId();
+    const count = await this.vectorStore.countIndexedItems(modelId);
+    if (count === 0) {
+      this.showAlert(getString('repair-none'));
+      return;
+    }
+    const confirmed = Services.prompt.confirm(
+      Z.getMainWindow(),
+      getString('repair-title'),
+      getString('repair-confirmMsg', { count, ...(await repairEstimateArgs(this.vectorStore, modelId, count)) })
+    );
+    if (!confirmed) return;
+    await this.runRepairWithProgress(modelId);
+  }
+
+  /**
+   * Outcome of the last startup repair offer, for diagnostics: the debug log
+   * of a dev session is reset when the self-test harness mounts, after it.
+   */
+  public lastRepairOffer: string = 'not run';
+
+  /** The startup side of the one-time repair offer; skipped while a run is pending. */
+  public async offerRepairAtStartup(): Promise<void> {
+    const Z = getZotero();
+    if (!Z) return;
+    try {
+      if (Z.Prefs.get(REPAIR_PENDING_PREF, true)) {
+        this.lastRepairOffer = 'skipped: a run is pending';
+        return;
+      }
+    } catch { /* no marker */ }
+    await this.ensureStoreReady();
+    if (!this.vectorStore) return;
+    this.lastRepairOffer = 'asking';
+    const outcome = await maybeOfferRepair(
+      {
+        isIndexing: () => this.indexing,
+        runRepair: () => this.runRepairWithProgress(getActiveModelId()),
+      },
+      this.vectorStore,
+    );
+    this.lastRepairOffer = outcome;
+    this.logger.info(`Repair offer at startup: ${outcome}`);
+  }
+
+  /**
+   * Run the repair for a model with the progress window, and record the model
+   * as done when the pass completes. Shared by the menu, the one-time offer and
+   * crash resume.
+   *
+   * @param items Check only these items (diagnostics); a partial run never
+   *   marks the model as done.
+   */
+  public async runRepairWithProgress(modelId: string, items?: any[]): Promise<void> {
+    if (this.indexing) {
+      this.showAlert(getString('indexing-alreadyInProgress'));
+      return;
+    }
+    await this.ensureStoreReady();
+    if (!this.vectorStore) return;
+
+    this.indexing = true;
+    const startedAt = Date.now();
+    const progress = new StableProgressWindow({
+      title: getString('repair-title'),
+      cancelCallback: () => this.logger.info('Repair cancelled by user'),
+    });
+    try {
+      progress.updateProgress(getString('repair-starting'), null);
+      const { summary, completed } = await runIndexRepair({
+        store: this.vectorStore, logger: this.logger, modelId, progress, items,
+      });
+      recordRepairDone(modelId, completed && !items);
+      if (!completed) {
+        if (progress.isCancelled()) {
+          showQuickNotification(getString('repair-cancelled'), 'default', 3000);
+        } else {
+          progress.error(getString('repair-modelChanged'), false);
+          setTimeout(() => progress.close(), 10000);
+        }
+        return;
+      }
+
+      const tick = 'chrome://zotero/skin/tick.png';
+      progress.setHeadline(getString('repair-complete'));
+      progress.addLine(getString('repair-summaryChecked', { checked: summary.checked, repaired: summary.repaired }), tick);
+      if (summary.repaired > 0) {
+        progress.addLine(getString('repair-summaryReasons', {
+          changed: summary.reasons['content-changed'],
+          missing: summary.reasons['chunk-count-differs'],
+          notes: summary.reasons['note-links-missing'],
+        }));
+        progress.addLine(getString('repair-summaryChunks', { embedded: summary.chunksEmbedded, reused: summary.chunksReused }));
+      }
+      const skipped = summary.skippedMissing + summary.skippedUnreadable + summary.keptUnreachable;
+      if (skipped > 0) {
+        progress.addLine(getString('repair-summarySkipped', { count: skipped }));
+      }
+      if (summary.retryLater > 0) {
+        progress.addLine(getString('repair-summaryRetry', { retry: summary.retryLater }), 'chrome://zotero/skin/cross.png');
+      }
+      progress.addLine(getString('indexing-completeDuration', { duration: this.formatDuration(Date.now() - startedAt) }), tick);
+      progress.complete(getString('repair-complete'), true);
+    } catch (error: any) {
+      const message = error?.message || String(error);
+      this.logger.error(`Repair failed: ${message}`);
+      if (error?.stack) Zotero.debug(error.stack);
+      progress.error(getString('repair-failed', { error: message }), false);
+      setTimeout(() => progress.close(), 10000);
+      this.showAlert(getString('repair-failed', { error: message }));
+    } finally {
+      this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
+    }
+  }
+
 
   /**
    * Remove selected items from the ZotSeek index
@@ -1934,7 +2521,7 @@ class ZotSeekPlugin {
         progressWindow.setHeadline(getString('indexing-batchEmbedding', { current: batchNumber, total: totalBatches }));
         this.logger.info(`Batch ${batchNumber}/${totalBatches}: Embedding ${batchChunks.length} chunks`);
 
-        const { embeddings: embeddingMap, failedChunks, failedItems } = await embedChunksWithReuse(
+        const embedded = await embedChunksWithReuse(
           this.vectorStore!,
           extractedBatch,
           batchChunks,
@@ -1958,16 +2545,15 @@ class ZotSeekPlugin {
           { knownUnindexed: !isNoteBackfill }
         );
 
-        if (failedChunks > 0) {
-          const itemList = Array.from(failedItems).join(', ');
-          this.logger.warn(`Batch ${batchNumber}: ${failedChunks} chunks failed embedding and were skipped in: ${itemList}`);
-          progressWindow.addLine(getString('indexing-chunksFailed', { count: failedChunks, items: itemList }));
+        if (embedded.failedChunks > 0) {
+          const itemList = Array.from(embedded.failedItems).join(', ');
+          this.logger.warn(`Batch ${batchNumber}: ${embedded.failedChunks} chunks failed embedding and were skipped in: ${itemList}; those items will be retried on the next run`);
+          progressWindow.addLine(getString('indexing-chunksFailed', { count: embedded.failedChunks, items: itemList }));
         }
 
         // === STEP 3: Save this batch (CHECKPOINT) ===
         progressWindow.setHeadline(getString('indexing-batchSaving', { current: batchNumber, total: totalBatches }));
 
-        const batchEmbeddings: PaperEmbedding[] = [];
         for (const extracted of extractedBatch) {
           if (extracted.wasTruncated) {
             totalItemsTruncated++;
@@ -1980,58 +2566,34 @@ class ZotSeekPlugin {
               `Increase Max Chunks per Paper or switch to Summary mode to capture full content.`
             );
           }
-
-          for (const chunk of extracted.chunks) {
-            const embeddingKey = `${extracted.itemId}_${chunk.index}`;
-            const embeddingResult = embeddingMap.get(embeddingKey);
-
-            if (embeddingResult) {
-              const libraryKey = libraryKeyFromLocalID(extracted.libraryId);
-              if (!libraryKey) {
-                this.logger.warn(`[bulk-index] Cannot resolve libraryKey for item ${extracted.itemId} (libraryId=${extracted.libraryId}); skipping chunk`);
-                continue;
-              }
-              batchEmbeddings.push({
-                itemId: extracted.itemId,
-                chunkIndex: chunk.index,
-                libraryKey,
-                itemKey: extracted.itemKey,
-                libraryId: extracted.libraryId,
-                title: extracted.title,
-                abstract: extracted.abstract || undefined,
-                chunkText: chunk.text,
-                textSource: chunk.type,
-                embedding: embeddingResult.embedding,
-                modelId: embeddingResult.modelId,
-                indexedAt: new Date().toISOString(),
-                contentHash: extracted.contentHash,
-                pageNumber: chunk.pageNumber,
-                paragraphIndex: chunk.paragraphIndex,
-                noteKey: chunk.noteKey,
-                startChar: chunk.startChar,
-                endChar: chunk.endChar,
-                wasTruncated: extracted.wasTruncated,
-                pagesIndexed: extracted.pagesIndexed,
-                pagesTotal: extracted.pagesTotal,
-              });
-            }
-          }
         }
+
+        // #53: items with a failed chunk are not recorded as indexed; an item
+        // that was already indexed keeps its old chunks (notes backfill only,
+        // since plain bulk indexing only takes unindexed items).
+        const batchWrite = await buildBatchWrite(
+          this.vectorStore!, extractedBatch, embedded, this.logger, 'bulk-index',
+          { knownUnindexed: !isNoteBackfill }
+        );
+        const batchEmbeddings = batchWrite.embeddings;
 
         // Save this batch to database. replaceItems makes the delete of any
         // pre-existing chunks for the active model part of the same
         // transaction as the write, so an interruption can never leave an
         // item with its old chunks gone and no new ones.
-        await this.vectorStore!.putBatch(batchEmbeddings, { replaceItems: true });
+        await this.vectorStore!.putBatch(batchEmbeddings, {
+          replaceItems: true,
+          skipItemModelsFor: batchWrite.skipItemModelsFor,
+        });
 
         // Refresh the index-status column for the items we just touched
         itemTreeIndexColumn.invalidate(extractedBatch.map(e => e.itemId));
 
-        totalItemsIndexed += extractedBatch.length;
+        totalItemsIndexed += batchWrite.recordedItemIds.length;
         totalChunksIndexed += batchEmbeddings.length;
 
-        this.logger.info(`Checkpoint ${batchNumber}/${totalBatches}: Saved ${batchEmbeddings.length} chunks from ${extractedBatch.length} items`);
-        progressWindow.addCheckpointLine(getString('indexing-checkpoint', { current: batchNumber, total: totalBatches, items: extractedBatch.length, chunks: batchEmbeddings.length }));
+        this.logger.info(`Checkpoint ${batchNumber}/${totalBatches}: Saved ${batchEmbeddings.length} chunks from ${extractedBatch.length} items (${batchWrite.recordedItemIds.length} recorded as indexed)`);
+        progressWindow.addCheckpointLine(getString('indexing-checkpoint', { current: batchNumber, total: totalBatches, items: batchWrite.recordedItemIds.length, chunks: batchEmbeddings.length }));
       }
 
       // Store the indexing mode in metadata so we know what mode was used to build the index
@@ -2118,6 +2680,7 @@ class ZotSeekPlugin {
       }
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 
@@ -2127,7 +2690,8 @@ class ZotSeekPlugin {
    */
   private async indexItemsSilent(items: any[]): Promise<void> {
     if (this.indexing) {
-      this.logger.debug('Indexing already in progress, skipping auto-index');
+      for (const item of items) if (item?.id != null) deferredAutoIndexIds.add(item.id);
+      this.logger.debug(`Indexing already in progress: ${items.length} auto-index item(s) deferred until it ends`);
       return;
     }
 
@@ -2234,7 +2798,7 @@ class ZotSeekPlugin {
       }
 
       // Generate embeddings with progress updates
-      const { embeddings: embeddingMap, failedChunks, failedItems } = await embedChunksWithReuse(
+      const embedded = await embedChunksWithReuse(
         this.vectorStore!,
         extractedItems,
         textsForEmbedding,
@@ -2245,9 +2809,7 @@ class ZotSeekPlugin {
 
       // Store embeddings with chunk metadata
       itemRow.setText(getString('indexing-saving'));
-      const paperEmbeddings: PaperEmbedding[] = [];
       let autoTruncatedCount = 0;
-
       for (const extracted of extractedItems) {
         if (extracted.wasTruncated) {
           autoTruncatedCount++;
@@ -2259,42 +2821,16 @@ class ZotSeekPlugin {
             `Increase Max Chunks per Paper to capture full content.`
           );
         }
-
-        const libraryKey = libraryKeyFromLocalID(extracted.libraryId);
-        if (!libraryKey) {
-          this.logger.warn(`[auto-index] Cannot resolve libraryKey for item ${extracted.itemId} (libraryId=${extracted.libraryId}); skipping`);
-          continue;
-        }
-        for (const chunk of extracted.chunks) {
-          const embeddingKey = `${extracted.itemId}_${chunk.index}`;
-          const embeddingData = embeddingMap.get(embeddingKey);
-          if (!embeddingData) continue;
-
-          paperEmbeddings.push({
-            itemId: extracted.itemId,
-            chunkIndex: chunk.index,
-            libraryKey,
-            itemKey: extracted.itemKey,
-            libraryId: extracted.libraryId,
-            title: extracted.title,
-            abstract: extracted.abstract || undefined,
-            chunkText: chunk.text,
-            textSource: chunk.type,
-            embedding: embeddingData.embedding,
-            modelId: embeddingData.modelId,
-            indexedAt: new Date().toISOString(),
-            contentHash: extracted.contentHash,
-            pageNumber: chunk.pageNumber,
-            paragraphIndex: chunk.paragraphIndex,
-            noteKey: chunk.noteKey,
-            startChar: chunk.startChar,
-            endChar: chunk.endChar,
-            wasTruncated: extracted.wasTruncated,
-            pagesIndexed: extracted.pagesIndexed,
-            pagesTotal: extracted.pagesTotal,
-          });
-        }
       }
+
+      // #53: an item with a failed chunk is not recorded as indexed. An item
+      // that was already indexed keeps its old chunks and row, so an edit that
+      // hits an embedding failure never leaves it worse than before.
+      const batchWrite = await buildBatchWrite(
+        this.vectorStore!, extractedItems, embedded, this.logger, 'auto-index'
+      );
+      const paperEmbeddings = batchWrite.embeddings;
+      const failedChunks = embedded.failedChunks;
 
       // Store in vector store
       // replaceItems: this is a re-index path once note edits trigger
@@ -2303,16 +2839,19 @@ class ZotSeekPlugin {
       // transaction, means an interruption mid-run cannot leave an item with
       // its old chunks deleted and no new ones written. An item that produced
       // no embeddings at all is not in this batch, so it is never deleted.
-      await this.vectorStore!.putBatch(paperEmbeddings, { replaceItems: true });
+      await this.vectorStore!.putBatch(paperEmbeddings, {
+        replaceItems: true,
+        skipItemModelsFor: batchWrite.skipItemModelsFor,
+      });
 
       // Refresh column status for the items we just indexed
       itemTreeIndexColumn.invalidate(extractedItems.map(e => e.itemId));
 
       if (failedChunks > 0) {
-        const itemList = Array.from(failedItems).join(', ');
-        this.logger.warn(`Auto-index: ${failedChunks} chunks failed in: ${itemList}`);
+        const itemList = Array.from(embedded.failedItems).join(', ');
+        this.logger.warn(`Auto-index: ${failedChunks} chunks failed in: ${itemList}; those items will be retried on the next run`);
       }
-      this.logger.info(`Auto-indexed ${extractedItems.length} items (${paperEmbeddings.length} chunks, ${failedChunks} failed)`);
+      this.logger.info(`Auto-indexed ${batchWrite.recordedItemIds.length} of ${extractedItems.length} items (${paperEmbeddings.length} chunks, ${failedChunks} failed, ${batchWrite.keptOldItemIds.size} kept their previous chunks)`);
 
       // Show success - use try-catch for setIcon as it may not exist in all Zotero versions
       try { itemRow.setIcon('chrome://zotero/skin/tick.png'); } catch { /* ignore */ }
@@ -2343,6 +2882,7 @@ class ZotSeekPlugin {
       progressWin.startCloseTimer(4000);
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 
@@ -2548,6 +3088,9 @@ class ZotSeekPlugin {
     try {
       await this.ensureStoreReady();
 
+      // A model indexed from nothing by this version needs no repair pass.
+      const startedEmpty = (await this.vectorStore!.countIndexedItems(activeModelId)) === 0;
+
       const missing = await this.vectorStore!.getItemsMissingModel(activeModelId);
 
       if (missing.length === 0) {
@@ -2621,65 +3164,38 @@ class ZotSeekPlugin {
         itemRow.setText(`Embedding batch ${batchNumber}/${totalBatches} (${batchChunks.length} chunks)...`);
         this.logger.info(`reindexForActiveModel: batch ${batchNumber}/${totalBatches}: embedding ${batchChunks.length} chunks`);
 
-        const { embeddings: embeddingMap, failedChunks, failedItems } = await embedChunks(
+        const embedded = await embedChunks(
           batchChunks,
           () => { /* no per-chunk progress text in this path, matches prior behavior */ }
         );
 
-        if (failedChunks > 0) {
-          totalFailedChunks += failedChunks;
-          this.logger.warn(`reindexForActiveModel: batch ${batchNumber}: ${failedChunks} chunks failed in: ${Array.from(failedItems).join(', ')}`);
+        if (embedded.failedChunks > 0) {
+          totalFailedChunks += embedded.failedChunks;
+          this.logger.warn(`reindexForActiveModel: batch ${batchNumber}: ${embedded.failedChunks} chunks failed in: ${Array.from(embedded.failedItems).join(', ')}; those items will be retried on the next run`);
         }
 
-        // STEP 3: Save this batch (CHECKPOINT) — no deleteItemChunks: items have
-        // no active-model chunks yet; putBatch adds alongside other models' chunks.
+        // STEP 3: Save this batch (CHECKPOINT). These items have no item_models
+        // row for the active model, but since #53 one can still hold chunks
+        // from an earlier attempt where a chunk failed: replaceItems drops
+        // those (for this model only) so no stale chunk row survives the retry.
         itemRow.setText(`Saving batch ${batchNumber}/${totalBatches}...`);
-        const batchEmbeddings: PaperEmbedding[] = [];
-        for (const extracted of extractedBatch) {
-          const libKey = libraryKeyFromLocalID(extracted.libraryId);
-          if (!libKey) {
-            this.logger.warn(`[reindex] Cannot resolve libraryKey for item ${extracted.itemId} (libraryId=${extracted.libraryId}); skipping`);
-            continue;
-          }
-          for (const chunk of extracted.chunks) {
-            const embeddingKey = `${extracted.itemId}_${chunk.index}`;
-            const embeddingData = embeddingMap.get(embeddingKey);
-            if (!embeddingData) continue;
-            batchEmbeddings.push({
-              itemId: extracted.itemId,
-              chunkIndex: chunk.index,
-              libraryKey: libKey,
-              itemKey: extracted.itemKey,
-              libraryId: extracted.libraryId,
-              title: extracted.title,
-              abstract: extracted.abstract || undefined,
-              chunkText: chunk.text,
-              textSource: chunk.type,
-              embedding: embeddingData.embedding,
-              modelId: embeddingData.modelId,
-              indexedAt: new Date().toISOString(),
-              contentHash: extracted.contentHash,
-              pageNumber: chunk.pageNumber,
-              paragraphIndex: chunk.paragraphIndex,
-              noteKey: chunk.noteKey,
-              startChar: chunk.startChar,
-              endChar: chunk.endChar,
-              wasTruncated: extracted.wasTruncated,
-              pagesIndexed: extracted.pagesIndexed,
-              pagesTotal: extracted.pagesTotal,
-            });
-          }
-        }
-
-        await this.vectorStore!.putBatch(batchEmbeddings);
+        const batchWrite = await buildBatchWrite(
+          this.vectorStore!, extractedBatch, embedded, this.logger, 'reindex', { knownUnindexed: true }
+        );
+        const batchEmbeddings = batchWrite.embeddings;
+        await this.vectorStore!.putBatch(batchEmbeddings, {
+          replaceItems: true,
+          skipItemModelsFor: batchWrite.skipItemModelsFor,
+        });
         itemTreeIndexColumn.invalidate(extractedBatch.map(e => e.itemId));
 
-        totalItemsIndexed += extractedBatch.length;
+        totalItemsIndexed += batchWrite.recordedItemIds.length;
         totalChunksIndexed += batchEmbeddings.length;
         this.logger.info(`reindexForActiveModel: checkpoint ${batchNumber}/${totalBatches}: saved ${batchEmbeddings.length} chunks from ${extractedBatch.length} items`);
       }
 
       this.logger.info(`reindexForActiveModel: indexed ${totalItemsIndexed} items (${totalChunksIndexed} chunks, ${totalFailedChunks} failed) for model ${activeModelId}`);
+      if (startedEmpty) recordRepairDone(activeModelId, true);
       try { itemRow.setIcon('chrome://zotero/skin/tick.png'); } catch { /* ignore */ }
       itemRow.setText(totalFailedChunks > 0
         ? `${totalChunksIndexed} chunks indexed (${totalFailedChunks} failed)`
@@ -2693,6 +3209,7 @@ class ZotSeekPlugin {
       progressWin.startCloseTimer(4000);
     } finally {
       this.indexing = false;
+      flushDeferredAutoIndex((items) => this.indexItemsSilent(items));
     }
   }
 
@@ -2718,6 +3235,8 @@ if (Z) {
   Z.ZotSeek = addon;
   // Exposed for runtime diagnostics/testing via execute_js
   Z.ZotSeek.StableProgressWindow = StableProgressWindow;
+  Z.ZotSeek._runIndexRepair = runIndexRepair;
+  Z.ZotSeek._maybeOfferRepair = maybeOfferRepair;
 }
 
 // Also expose on _globalThis for bootstrap access

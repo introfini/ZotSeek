@@ -24,6 +24,7 @@ import {
   libraryKeyFromLocalID,
 } from './identity-resolver';
 import { escapeLikePattern } from './keyword-backfill';
+import type { StoredItemProfile } from './index-integrity';
 
 declare const Zotero: any;
 declare const PathUtils: any;
@@ -142,6 +143,8 @@ const MAX_TERM_MATCH_CHUNKS = 600;
 export class VectorStoreSQLite {
   private logger: Logger;
   private initialized = false;
+  /** The init attempt in flight, shared by concurrent callers. */
+  private initPromise: Promise<void> | null = null;
   private attached = false;
   private onConnectRegistered = false;
   private cache: {
@@ -216,7 +219,20 @@ export class VectorStoreSQLite {
    */
   async init(): Promise<void> {
     if (this.initialized) return;
+    // Concurrent callers share one attempt. Startup work and the item column's
+    // lazy init can both get here first; two attempts each ran ATTACH, and the
+    // second failed with "database zotseek is already in use". A failed
+    // attempt is not cached, so a later call retries.
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.runInit();
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
 
+  private async runInit(): Promise<void> {
     this.logger.info('Initializing SQLite vector store with separate database...');
 
     try {
@@ -1923,8 +1939,15 @@ export class VectorStoreSQLite {
    *   write (a crash, a quit, a dropped ATTACH, a throwing insert) would leave
    *   the item with no chunks at all. `item_models` is deliberately left alone:
    *   the write re-upserts it, so an aborted transaction changes nothing.
+   * @param options.skipItemModelsFor `${libraryKey}|${itemKey}` keys whose
+   *   chunks are written without an item_models upsert (#53): an item indexed
+   *   for the first time with a failed chunk keeps its good chunks searchable
+   *   but still counts as not indexed, so the next run retries it.
    */
-  async putBatch(embeddings: PaperEmbedding[], options?: { replaceItems?: boolean }): Promise<void> {
+  async putBatch(
+    embeddings: PaperEmbedding[],
+    options?: { replaceItems?: boolean; skipItemModelsFor?: ReadonlySet<string> }
+  ): Promise<void> {
     await this.ensureInit();
     if (embeddings.length === 0) return;
 
@@ -1960,10 +1983,14 @@ export class VectorStoreSQLite {
           pagesIndexed: e.pagesIndexed,
           pagesTotal: e.pagesTotal,
         });
-        await this.upsertItemModel(pk, {
-          modelId: e.modelId, indexedAt: e.indexedAt, contentHash: e.contentHash,
-          wasTruncated: e.wasTruncated, pagesIndexed: e.pagesIndexed, pagesTotal: e.pagesTotal,
-        });
+        // #53: an item with a failed chunk gets its good chunks but no
+        // item_models row, so it still counts as not indexed and is retried.
+        if (!options?.skipItemModelsFor?.has(key)) {
+          await this.upsertItemModel(pk, {
+            modelId: e.modelId, indexedAt: e.indexedAt, contentHash: e.contentHash,
+            wasTruncated: e.wasTruncated, pagesIndexed: e.pagesIndexed, pagesTotal: e.pagesTotal,
+          });
+        }
         pkByIdent.set(key, pk);
       }
 
@@ -2127,6 +2154,96 @@ export class VectorStoreSQLite {
    * Return items in the store that have no coverage for the given modelId.
    * Uses parallel columnQueryAsync calls (Zotero multi-column quirk).
    */
+  /**
+   * What the store holds for one item under one model: the hash it was
+   * indexed at and its chunks counted by text_source. Null when the item has
+   * no item_models row for the model. Backs the repair pass, which compares
+   * this against a fresh extraction.
+   */
+  async getItemChunkProfile(libraryKey: string, itemKey: string, modelId: string): Promise<StoredItemProfile | null> {
+    await this.ensureInit();
+    const [pk, hash] = await Promise.all([
+      Zotero.DB.valueQueryAsync(
+        `SELECT im.item_pk FROM ${DB_NAME}.item_models im JOIN ${DB_NAME}.items i ON i.item_pk = im.item_pk
+          WHERE i.library_key = ? AND i.item_key = ? AND im.model_id = ?`,
+        [libraryKey, itemKey, modelId]),
+      Zotero.DB.valueQueryAsync(
+        `SELECT im.content_hash FROM ${DB_NAME}.item_models im JOIN ${DB_NAME}.items i ON i.item_pk = im.item_pk
+          WHERE i.library_key = ? AND i.item_key = ? AND im.model_id = ?`,
+        [libraryKey, itemKey, modelId]),
+    ]);
+    if (!pk || Number(pk) <= 0) return null;
+
+    // Parallel single-column reads: queryAsync() can return no rows for a
+    // multi-column SELECT in Zotero 8.
+    const groupSql = (col: string) =>
+      `SELECT ${col} FROM ${DB_NAME}.chunks WHERE item_pk = ? AND model_id = ?
+        GROUP BY text_source ORDER BY text_source`;
+    const [sources, counts, nullNoteKeys] = await Promise.all([
+      Zotero.DB.columnQueryAsync(groupSql('text_source'), [Number(pk), modelId]).then((r: any) => r || []),
+      Zotero.DB.columnQueryAsync(groupSql('COUNT(*)'), [Number(pk), modelId]).then((r: any) => r || []),
+      Zotero.DB.valueQueryAsync(
+        `SELECT COUNT(*) FROM ${DB_NAME}.chunks
+          WHERE item_pk = ? AND model_id = ? AND text_source = 'note' AND note_key IS NULL`,
+        [Number(pk), modelId]),
+    ]);
+    const sourceCounts: Record<string, number> = {};
+    let chunkCount = 0;
+    (sources as any[]).forEach((source: any, i: number) => {
+      const n = Number((counts as any[])[i]) || 0;
+      sourceCounts[String(source ?? '')] = n;
+      chunkCount += n;
+    });
+    return {
+      contentHash: hash ? String(hash) : null,
+      chunkCount,
+      sourceCounts,
+      nullNoteKeyCount: Number(nullNoteKeys) || 0,
+    };
+  }
+
+  /** Every item with an item_models row for the model, in insertion order. */
+  async listIndexedIdentities(modelId: string): Promise<Array<{ libraryKey: string; itemKey: string }>> {
+    await this.ensureInit();
+    const sql = (col: string) =>
+      `SELECT i.${col} FROM ${DB_NAME}.items i JOIN ${DB_NAME}.item_models im ON im.item_pk = i.item_pk
+        WHERE im.model_id = ? AND i.library_key != 'orphan' ORDER BY i.item_pk`;
+    const [libraryKeys, itemKeys] = await Promise.all([
+      Zotero.DB.columnQueryAsync(sql('library_key'), [modelId]).then((r: any) => r || []),
+      Zotero.DB.columnQueryAsync(sql('item_key'), [modelId]).then((r: any) => r || []),
+    ]);
+    return (libraryKeys as string[]).map((lk: string, i: number) => ({ libraryKey: lk, itemKey: (itemKeys as string[])[i] }));
+  }
+
+  /**
+   * How many items indexed under the model hold document text (content,
+   * methods, findings or fulltext chunks): the Full Document items, which are
+   * the costly part of a repair pass.
+   */
+  async countIndexedItemsWithDocumentText(modelId: string): Promise<number> {
+    await this.ensureInit();
+    const n = await Zotero.DB.valueQueryAsync(
+      `SELECT COUNT(DISTINCT c.item_pk) FROM ${DB_NAME}.chunks c
+         JOIN ${DB_NAME}.item_models im ON im.item_pk = c.item_pk AND im.model_id = c.model_id
+         JOIN ${DB_NAME}.items i ON i.item_pk = c.item_pk
+        WHERE c.model_id = ? AND i.library_key != 'orphan'
+          AND c.text_source IN ('content', 'methods', 'findings', 'fulltext')`,
+      [modelId]
+    );
+    return Number(n) || 0;
+  }
+
+  /** How many items have an item_models row for the model. */
+  async countIndexedItems(modelId: string): Promise<number> {
+    await this.ensureInit();
+    const n = await Zotero.DB.valueQueryAsync(
+      `SELECT COUNT(*) FROM ${DB_NAME}.item_models im JOIN ${DB_NAME}.items i ON i.item_pk = im.item_pk
+        WHERE im.model_id = ? AND i.library_key != 'orphan'`,
+      [modelId]
+    );
+    return Number(n) || 0;
+  }
+
   async getItemsMissingModel(modelId: string): Promise<Array<{ libraryKey: string; itemKey: string }>> {
     await this.ensureInit();
     const [libraryKeys, itemKeys] = await Promise.all([

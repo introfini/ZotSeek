@@ -11,6 +11,7 @@ zotseek-menu-indexSelected = Index Selected Items
 zotseek-menu-indexCollection = Index Current Collection
 zotseek-menu-updateLibrary = Update Entire Library
 zotseek-menu-backfillNotes = Add Note Text to Existing Items
+zotseek-menu-repairIndex = Verify and Repair Index
 zotseek-menu-removeFromIndex = Remove from Index
 zotseek-menu-findRelated = Find Related Documents
 
@@ -309,6 +310,56 @@ zotseek-notesBackfill-confirmMsg = { $count } indexed item(s) have notes that ar
     Their notes will be indexed and the rest of their content is reused, so this is much faster than a full re-index. Each item's PDF is still read again, so allow several minutes.
 
     Continue?
+
+# "Verify and Repair Index": re-reads every indexed item the way it was indexed and
+# rewrites only the items whose index is incomplete or out of date (#52, #53, #68).
+zotseek-repair-title = ZotSeek - Verify and Repair Index
+zotseek-repair-confirmMsg = ZotSeek will re-read the { $count } items indexed with the current model and rewrite only the ones whose index is incomplete or out of date.
+
+    Each item keeps the mode it was indexed in, and its notes only if it already had them. Unchanged items are not touched, and unchanged passages are not embedded again.
+
+    This takes about { $hours ->
+        [0] { $minutes } min
+       *[other] { $hours } h
+    }, longer on a slower computer. It runs in the background: you can keep working, pause or cancel it, or quit Zotero and continue at the next start. Continue?
+zotseek-repair-none = Nothing is indexed with the current embedding model yet, so there is nothing to verify.
+zotseek-repair-starting = Preparing the check...
+zotseek-repair-checking = Checking item { $current } of { $total }
+zotseek-repair-complete = Index verified
+zotseek-repair-summaryChecked = { $checked } { $checked ->
+    [one] item
+   *[other] items
+} checked, { $repaired } repaired
+zotseek-repair-summaryReasons = Changed text: { $changed } · missing passages: { $missing } · note links: { $notes }
+zotseek-repair-summaryChunks = { $embedded } { $embedded ->
+    [one] passage
+   *[other] passages
+} embedded, { $reused } reused
+zotseek-repair-summarySkipped = { $count } { $count ->
+    [one] item
+   *[other] items
+} skipped (deleted, unreadable, or file not on this computer)
+zotseek-repair-summaryRetry = { $retry ->
+    [one] 1 item had a passage that failed to embed; it will be retried on the next run
+   *[other] { $retry } items had a passage that failed to embed; they will be retried on the next run
+}
+zotseek-repair-cancelled = Index check cancelled
+zotseek-repair-modelChanged = The embedding model changed, so the check stopped. Run it again from the menu.
+zotseek-repair-failed = Index check failed: { $error }
+zotseek-repair-offer-title = ZotSeek - Check Your Index
+zotseek-repair-offer-message = This version of ZotSeek can repair gaps that earlier versions left in the index: passages that failed to embed and were never retried, note results that open the parent item instead of the note, and body text the previous version skipped while it kept reference lists.
+
+    It re-reads the { $count } items indexed with the current model and rewrites only the ones that need it. This takes about { $hours ->
+        [0] { $minutes } min
+       *[other] { $hours } h
+    }, longer on a slower computer. It runs in the background: you can keep working, pause or cancel it, or quit Zotero and continue at the next start.
+
+    You can also run it later from the ZotSeek menu: Verify and Repair Index.
+zotseek-repair-offer-checkNow = Check Now
+zotseek-repair-offer-later = Later
+zotseek-repair-resumeMessage = A Verify and Repair Index run was interrupted. Check the { $count } indexed items again now?
+
+    Items already repaired are not rewritten.
 zotseek-indexing-noItemsSelected = No items selected
 zotseek-indexing-removedItems = Removed { $count } item(s) from index
 zotseek-indexing-notInIndex = Selected items were not in the index
@@ -325,7 +376,7 @@ zotseek-indexing-modelLoaded = ✓ AI model loaded
 zotseek-indexing-batchExtracting = Batch { $current }/{ $total }: Extracting text...
 zotseek-indexing-batchEmbedding = Batch { $current }/{ $total }: Generating embeddings...
 zotseek-indexing-batchEmbeddingChunks = Batch { $current }/{ $total }: Embedding chunks
-zotseek-indexing-chunksFailed = ⚠ { $count } chunks skipped in: { $items }
+zotseek-indexing-chunksFailed = ⚠ { $count } chunks skipped in: { $items }. These items will be retried on the next run.
 zotseek-indexing-extractionFailed = ⚠ { $count } item(s) could not be read: { $items }
 zotseek-indexing-batchSaving = Batch { $current }/{ $total }: Saving checkpoint...
 zotseek-indexing-checkpoint = ✓ Checkpoint { $current }/{ $total }: { $items } items, { $chunks } chunks saved

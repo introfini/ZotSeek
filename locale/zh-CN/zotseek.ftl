@@ -11,6 +11,7 @@ zotseek-menu-indexSelected = 索引选中项
 zotseek-menu-indexCollection = 索引当前合集
 zotseek-menu-updateLibrary = 更新整个文献库索引
 zotseek-menu-backfillNotes = 为已索引项目添加笔记文本
+zotseek-menu-repairIndex = 检查并修复索引
 zotseek-menu-removeFromIndex = 从索引中移除
 zotseek-menu-findRelated = 查找相关文献
 
@@ -308,6 +309,43 @@ zotseek-notesBackfill-confirmMsg = 有 { $count } 个已索引的条目，其笔
     将索引这些笔记并复用条目其余内容，因此比完整重新索引快得多。但仍需重新读取每个条目的 PDF，请预留几分钟。
 
     继续？
+
+# “检查并修复索引”：按每个条目原来的索引方式重新读取，只重写索引不完整或已过时的条目（#52、#53、#68）。
+zotseek-repair-title = ZotSeek - 检查并修复索引
+zotseek-repair-confirmMsg = ZotSeek 将重新读取当前模型下已索引的 { $count } 个条目，只重写索引不完整或已过时的条目。
+
+    每个条目保留其原来的索引模式，仅在已有笔记时保留笔记。未变化的条目不会被改动，未变化的段落也不会重新嵌入。
+
+    大约需要 { $hours ->
+        [0] { $minutes } 分钟
+       *[other] { $hours } 小时
+    }，在较慢的电脑上会更久。它在后台运行：您可以继续工作、暂停或取消，也可以退出 Zotero 并在下次启动时继续。继续？
+zotseek-repair-none = 当前嵌入模型下尚无已索引的条目，无需检查。
+zotseek-repair-starting = 正在准备检查...
+zotseek-repair-checking = 正在检查第 { $current } / { $total } 个条目
+zotseek-repair-complete = 索引已检查
+zotseek-repair-summaryChecked = 已检查 { $checked } 个条目，修复 { $repaired } 个
+zotseek-repair-summaryReasons = 文本已变化：{ $changed } · 缺少段落：{ $missing } · 笔记链接：{ $notes }
+zotseek-repair-summaryChunks = 新嵌入 { $embedded } 个段落，复用 { $reused } 个
+zotseek-repair-summarySkipped = 跳过 { $count } 个条目（已删除、无法读取或文件不在此电脑上）
+zotseek-repair-summaryRetry = { $retry } 个条目有段落嵌入失败，将在下次运行时重试
+zotseek-repair-cancelled = 索引检查已取消
+zotseek-repair-modelChanged = 嵌入模型已更改，检查已停止。请从菜单重新运行。
+zotseek-repair-failed = 索引检查失败：{ $error }
+zotseek-repair-offer-title = ZotSeek - 检查您的索引
+zotseek-repair-offer-message = 此版本的 ZotSeek 可以修复早期版本在索引中留下的缺口：嵌入失败后从未重试的段落、打开父条目而非笔记本身的笔记结果，以及上一版本跳过的正文（同时保留了参考文献列表）。
+
+    它会重新读取当前模型下已索引的 { $count } 个条目，只重写需要修复的条目。大约需要 { $hours ->
+        [0] { $minutes } 分钟
+       *[other] { $hours } 小时
+    }，在较慢的电脑上会更久。它在后台运行：您可以继续工作、暂停或取消，也可以退出 Zotero 并在下次启动时继续。
+
+    您也可以稍后从 ZotSeek 菜单运行：检查并修复索引。
+zotseek-repair-offer-checkNow = 立即检查
+zotseek-repair-offer-later = 稍后
+zotseek-repair-resumeMessage = 上一次“检查并修复索引”被中断。现在重新检查 { $count } 个已索引条目？
+
+    已修复的条目不会被重写。
 zotseek-indexing-noItemsSelected = 未选择条目
 zotseek-indexing-removedItems = 已从索引中移除 { $count } 个条目
 zotseek-indexing-notInIndex = 选中的条目不在索引中
@@ -324,7 +362,7 @@ zotseek-indexing-modelLoaded = ✓ AI模型已加载
 zotseek-indexing-batchExtracting = 批次 { $current }/{ $total }：正在提取文本...
 zotseek-indexing-batchEmbedding = 批次 { $current }/{ $total }：正在生成嵌入向量...
 zotseek-indexing-batchEmbeddingChunks = 批次 { $current }/{ $total }：嵌入分块
-zotseek-indexing-chunksFailed = ⚠ { $count } 个分块已跳过：{ $items }
+zotseek-indexing-chunksFailed = ⚠ { $count } 个分块已跳过：{ $items }。下次运行时将重试这些条目。
 zotseek-indexing-extractionFailed = ⚠ { $count } 个条目无法读取：{ $items }
 zotseek-indexing-batchSaving = 批次 { $current }/{ $total }：正在保存检查点...
 zotseek-indexing-checkpoint = ✓ 检查点 { $current }/{ $total }：{ $items } 个条目，{ $chunks } 个分块已保存
