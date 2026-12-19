@@ -2,6 +2,12 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
+## [1.23.0] - 2026-12-19
+
+Stable release of Verify and Repair Index, the partial-write fix and the references fix introduced in 1.23.0-beta.1 (detailed below), which also carries the MCP fix from 1.22.9. No changes since the beta: it ran for 17 days and 988 downloads without a reported problem.
+
+---
+
 ## [1.23.0-beta.1] - 2026-12-02
 
 ### Added
