@@ -40,6 +40,25 @@ test('a word ending in an accented letter and a letter is not an initial', () =>
   }
 });
 
+test('a sentence is never cut inside a number', () => {
+  const chunk = 'We used version 2.5 of the tool on all data. The effect was significant (p < 0.05) in both groups.';
+  assert.deepEqual(displaySentences(chunk),
+    ['We used version 2.5 of the tool on all data.', 'The effect was significant (p < 0.05) in both groups.']);
+  assert.equal(bestSentence(chunk, 'version of the tool'), 'We used version 2.5 of the tool on all data.');
+});
+
+test('a web address stays whole', () => {
+  assert.deepEqual(displaySentences('The code is at www.example.org/tools/readme.md for everyone. A second sentence follows here.'),
+    ['The code is at www.example.org/tools/readme.md for everyone.', 'A second sentence follows here.']);
+});
+
+test('a lost space or a citation number after a full stop still ends the sentence', () => {
+  assert.deepEqual(displaySentences('This is a limit of the model.The next section explains why.'),
+    ['This is a limit of the model.', 'The next section explains why.']);
+  assert.deepEqual(displaySentences('This is a limit of the model.12 The next section explains why.'),
+    ['This is a limit of the model.', '12 The next section explains why.']);
+});
+
 test('numbers alone do not make a statement', () => assert.equal(looksLikeStatement('10 20 30 40 50'), false));
 
 test('an empty passage gives an empty sentence', () => assert.equal(bestSentence('', 'any words at all here'), ''));
