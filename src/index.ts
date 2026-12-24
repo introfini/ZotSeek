@@ -43,6 +43,7 @@ import {
 import { getChunkOptionsFromPrefs } from './utils/chunker';
 import { splitReusable, ReuseCandidate, StoredEmbeddings } from './core/embedding-reuse';
 import { initServerManager, shutdownServerManager } from './server/server-manager';
+import { startCitationDialog, stopCitationDialog } from './ui/citation-dialog';
 import { registerModelsResourceSubstitution, verifyModelsResourceSubstitution } from './core/model-download';
 // Self-test harness (mounted only when extensions.zotseek.devMode = true)
 import { selfTest as zotseekSelfTest } from './dev/self-test';
@@ -910,6 +911,7 @@ class ZotSeekPlugin {
       'zotseek.indexNotes': false,      // Index child note text with the parent item (issue #50)
       'zotseek.noteIndexDelay': 60,     // Quiet period in seconds before re-indexing after a note edit
       'zotseek.searchHistory': '[]',    // JSON array of the last 10 queries run in the search dialog, newest first
+      'zotseek.citationDialog.enabled': true, // Related passages in Zotero's Add/Edit Citation dialog
       // Experimental: run embeddings on the GPU via WebGPU (Zotero 11+ only).
       // Off by default: Firefox 153's WebGPU is 6-11x SLOWER than the WASM
       // path for this workload (measured on Apple Silicon; see issue #2).
@@ -987,6 +989,9 @@ class ZotSeekPlugin {
     toolbarButton.registerToolsMenu();
     this.windowUI.start(Z.getMainWindows().filter(isMainWindowReady));
     this.logger.info('Window UI set up');
+
+    // Related passages in each Add/Edit Citation dialog that opens
+    startCitationDialog();
 
     // Register reader toolbar button
     await toolbarButton.registerReaderToolbar();
@@ -3025,6 +3030,7 @@ class ZotSeekPlugin {
 
     // Unregister local MCP/REST endpoints and pref observer
     shutdownServerManager();
+    stopCitationDialog();
 
     // Remove the context menus and toolbar buttons from every main window
     const Z = getZotero();

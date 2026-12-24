@@ -479,6 +479,7 @@ class PreferencesManager {
       indexScope: Z.Prefs.get('zotseek.indexScope', true) || 'user',
       autoCompact: Z.Prefs.get('zotseek.autoCompact', true) ?? true,
       indexNotes: Z.Prefs.get('zotseek.indexNotes', true) === true,
+      citationDialog: Z.Prefs.get('zotseek.citationDialog.enabled', true) ?? true,
       noteIndexDelay: Z.Prefs.get('zotseek.noteIndexDelay', true) ?? 60,
     };
 
@@ -499,6 +500,7 @@ class PreferencesManager {
     this.setCheckboxValue('zotseek-pref-mcpServer', prefs.mcpServer);
     this.setCheckboxValue('zotseek-pref-autoCompact', prefs.autoCompact);
     this.setCheckboxValue('zotseek-pref-indexNotes', prefs.indexNotes);
+    this.setCheckboxValue('zotseek-pref-citationDialog', prefs.citationDialog);
 
     // Automatic compaction rides on Zotero.DB.onIdle, which only exists on
     // Zotero 10+. Disable the control rather than hide it, so the requirement
@@ -711,6 +713,15 @@ class PreferencesManager {
         const checked = autoCompactCheckbox.checked;
         Z.Prefs.set('zotseek.autoCompact', checked, true);
         this.logger.info(`Automatic compaction changed to: ${checked}`);
+      });
+    }
+
+    const citationDialogCheckbox = doc.getElementById('zotseek-pref-citationDialog') as any;
+    if (citationDialogCheckbox) {
+      citationDialogCheckbox.addEventListener('command', () => {
+        const checked = citationDialogCheckbox.checked;
+        Z.Prefs.set('zotseek.citationDialog.enabled', checked, true);
+        this.logger.info(`Related passages in the citation dialog changed to: ${checked}`);
       });
     }
 
