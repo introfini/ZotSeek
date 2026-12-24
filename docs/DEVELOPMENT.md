@@ -276,7 +276,8 @@ The bootstrap lifecycle hooks (from [Plugin Lifecycle docs](https://windingwind.
 | `startup()` | Plugin is being loaded | Initialize everything needed |
 | `shutdown()` | Plugin is being unloaded | Clean up resources |
 | `uninstall()` | Plugin is being uninstalled | Perform cleanup for uninstallation |
-| `onMainWindowLoad()` | Main window opens (can happen multiple times) | Initialize UI changes |
+| `onMainWindowLoad()` | Main window opens, once per window. On Zotero 11 no library view exists yet | Window-level UI (context menus, FTL) |
+| `onLibraryViewLoad()` | Zotero 11+: a library tab's view finished loading | UI inside the library view (items toolbar) |
 | `onMainWindowUnload()` | Main window closes (can happen multiple times) | Remove window-specific changes |
 
 > ⚠️ **Critical insight from docs:** "If the main Zotero window is already open when your plugin loads, `onMainWindowLoad` won't be called on the existing windows."

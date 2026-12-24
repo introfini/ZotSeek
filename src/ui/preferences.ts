@@ -611,6 +611,15 @@ class PreferencesManager {
           this.loadStatsAndCheckMismatch();
         }
       });
+
+      // The two cards are a second way to pick the mode
+      for (const [cardId, mode] of [['zotseek-mode-abstract-card', 'abstract'], ['zotseek-mode-full-card', 'full']]) {
+        doc.getElementById(cardId)?.addEventListener('click', () => {
+          indexingModeMenu.value = mode;
+          indexingModeMenu.dispatchEvent(new (doc.defaultView as any).Event('command'));
+          this.updateModeCards();
+        });
+      }
     }
 
     // Embedding model change: download-on-select, confirm, model-scoped re-index

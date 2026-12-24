@@ -6,8 +6,7 @@
  * without them: on macOS a main window closed and reopened while Zotero keeps
  * running, and on Zotero 11 any additional window. This class sets the UI up
  * in every window that loads after start(), tears it down on unload, and
- * tolerates Zotero 11 loading and unloading the same window more than once
- * (its hooks follow the window's library views, not the window itself).
+ * tolerates a window being reported more than once.
  */
 
 type SetUp<W> = (win: W) => () => void;
@@ -61,15 +60,16 @@ export class PerWindowUI<W> {
 }
 
 /**
- * Whether a main window currently shows a library. Zotero 11 main windows can
- * hold only reader or note tabs (`ZoteroPane.libraryView` is null then), and
- * the plugin hooks only fire for windows with a library view. Zotero 10 has no
- * `libraryView`, and its one main window always shows the library.
+ * Whether a main window has loaded far enough to take our UI. A window that is
+ * not ready yet is reported later through onMainWindowLoad.
+ *
+ * Whether it shows a library does not matter: the context menus belong to the
+ * window. Zotero 11 restores a session with a reader tab in front without
+ * creating a library view, and onMainWindowLoad runs only once per window, so a
+ * window skipped for lacking one would stay without menus until a restart.
  */
-export function hasLibraryView(win: any): boolean {
-  const pane = win?.ZoteroPane;
-  if (!pane) return false;
-  return !('libraryView' in pane) || !!pane.libraryView;
+export function isMainWindowReady(win: any): boolean {
+  return !!win?.ZoteroPane && win.document?.readyState === 'complete';
 }
 
 /**
@@ -84,14 +84,4 @@ export function itemsViewsOf(win: any): any[] {
     ? pane.libraryViews.map((view: any) => view?.itemsView)
     : [pane.itemsView];
   return views.filter(Boolean);
-}
-
-/**
- * Whether a Zotero.Notifier event means a library tab may have a new view.
- * Zotero 11 tells plugins only about a window's first library view, so the
- * toolbar of every later library tab is found through these events instead.
- */
-export function isLibraryTabEvent(event: string, type: string, ids: unknown[], extraData: any): boolean {
-  if (type !== 'tab' || !['add', 'select', 'load'].includes(event)) return false;
-  return ids.some((id) => extraData?.[id as string]?.type === 'library');
 }

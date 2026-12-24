@@ -2,6 +2,20 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Zotero 11: ZotSeek's context menus were missing for the whole session when Zotero had been closed with a PDF or note tab in front, and in any window without a library tab when ZotSeek was installed, updated or enabled. They are now added to every main window.
+
+### Changed
+- README: Zotero 11 is listed as supported. This version was tested on the final 11.0 and on 10.0.11.
+
+### Technical
+- Zotero 11.0 calls `onMainWindowLoad` once per window, before any library view exists, and creates no library view for a session restored on a reader tab. Startup skipped windows without a library view and nothing reported them again. `isMainWindowReady()` replaces that check, and the new `onLibraryViewLoad` hook replaces the tab notifier that added the toolbar button to later library tabs.
+- The settings pane has no inline event handlers left (`content/preferences-pane.js`), ahead of the Content Security Policy Zotero plans to turn on for `chrome:` documents. A test keeps inline scripts and handlers out of `content/`.
+
+---
+
 ## [1.23.0] - 2026-12-19
 
 Stable release of Verify and Repair Index, the partial-write fix and the references fix introduced in 1.23.0-beta.1 (detailed below), which also carries the MCP fix from 1.22.9. No changes since the beta: it ran for 17 days and 988 downloads without a reported problem.

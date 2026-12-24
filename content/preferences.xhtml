@@ -1,7 +1,5 @@
 <vbox id="zotseek-preferences"
-      xmlns:html="http://www.w3.org/1999/xhtml"
-      onload="Zotero.ZotSeek?.hooks.onPrefsEvent('load', {window})"
-      onunload="Zotero.ZotSeek?.hooks.onPrefsEvent('unload', {window})">
+      xmlns:html="http://www.w3.org/1999/xhtml">
 
 <linkset>
   <html:link rel="localization" href="zotseek.ftl"/>
@@ -287,8 +285,7 @@
     <!-- Abstract Only Option -->
     <html:div id="zotseek-mode-abstract-card"
               class="zotseek-mode-card-unselected"
-              style="flex: 1; border-radius: 8px; padding: 12px; cursor: pointer; border-width: 2px; border-style: solid;"
-              onclick="document.getElementById('zotseek-pref-indexingMode').value = 'abstract'; document.getElementById('zotseek-pref-indexingMode').dispatchEvent(new Event('command')); Zotero.ZotSeek?.hooks?.onPrefsEvent?.('updateModeCards');">
+              style="flex: 1; border-radius: 8px; padding: 12px; cursor: pointer; border-width: 2px; border-style: solid;">
       <html:div style="display: flex; align-items: center; margin-bottom: 6px;">
         <html:span id="zotseek-mode-abstract-radio" style="width: 16px; height: 16px; border: 2px solid var(--zotseek-text-tertiary); border-radius: 50%; margin-right: 8px; display: flex; align-items: center; justify-content: center;">
         </html:span>
@@ -303,8 +300,7 @@
     <!-- Full Paper Option -->
     <html:div id="zotseek-mode-full-card"
               class="zotseek-mode-card-selected"
-              style="flex: 1; border-radius: 8px; padding: 12px; cursor: pointer; border-width: 2px; border-style: solid;"
-              onclick="document.getElementById('zotseek-pref-indexingMode').value = 'full'; document.getElementById('zotseek-pref-indexingMode').dispatchEvent(new Event('command')); Zotero.ZotSeek?.hooks?.onPrefsEvent?.('updateModeCards');">
+              style="flex: 1; border-radius: 8px; padding: 12px; cursor: pointer; border-width: 2px; border-style: solid;">
       <html:div style="display: flex; align-items: center; margin-bottom: 6px;">
         <html:span id="zotseek-mode-full-radio" style="width: 16px; height: 16px; border: 2px solid var(--zotseek-blue); border-radius: 50%; margin-right: 8px; display: flex; align-items: center; justify-content: center;">
           <html:span style="width: 8px; height: 8px; background: var(--zotseek-blue); border-radius: 50%;"></html:span>

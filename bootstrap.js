@@ -70,6 +70,11 @@ function onMainWindowUnload({ window: win }) {
   Zotero.ZotSeek?.hooks.onMainWindowUnload(win);
 }
 
+// Zotero 11+: called for every library view, after its toolbar exists
+function onLibraryViewLoad({ window: win }) {
+  Zotero.ZotSeek?.hooks.onLibraryViewLoad(win);
+}
+
 function shutdown({ id, version, resourceURI, rootURI }, reason) {
   if (reason === APP_SHUTDOWN) {
     return;

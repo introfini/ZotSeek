@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { PerWindowUI, hasLibraryView, isLibraryTabEvent, itemsViewsOf } from '../src/ui/per-window-ui';
+import { PerWindowUI, isMainWindowReady, itemsViewsOf } from '../src/ui/per-window-ui';
 
 type Win = { name: string };
 
@@ -85,19 +85,21 @@ describe('per-window UI (issue #70)', () => {
   });
 });
 
-describe('hasLibraryView', () => {
-  test('a Zotero 10 window always has its library view', () => {
-    assert.equal(hasLibraryView({ ZoteroPane: {} }), true);
+describe('isMainWindowReady', () => {
+  const loaded = { readyState: 'complete' };
+
+  test('a loaded window is ready whether or not it shows a library', () => {
+    // Zotero 11.0 calls onMainWindowLoad once per window, so a window restored
+    // on a reader tab and skipped here would never get the context menus
+    assert.equal(isMainWindowReady({ document: loaded, ZoteroPane: { libraryView: null } }), true);
+    assert.equal(isMainWindowReady({ document: loaded, ZoteroPane: { libraryView: {} } }), true);
+    assert.equal(isMainWindowReady({ document: loaded, ZoteroPane: {} }), true);
   });
 
-  test('a Zotero 11 window has one only while ZoteroPane.libraryView is set', () => {
-    assert.equal(hasLibraryView({ ZoteroPane: { libraryView: {} } }), true);
-    assert.equal(hasLibraryView({ ZoteroPane: { libraryView: null } }), false);
-  });
-
-  test('a window without ZoteroPane has none', () => {
-    assert.equal(hasLibraryView({}), false);
-    assert.equal(hasLibraryView(null), false);
+  test('a window still loading is left to onMainWindowLoad', () => {
+    assert.equal(isMainWindowReady({ document: { readyState: 'interactive' }, ZoteroPane: {} }), false);
+    assert.equal(isMainWindowReady({ document: loaded }), false);
+    assert.equal(isMainWindowReady(null), false);
   });
 });
 
@@ -118,23 +120,5 @@ describe('itemsViewsOf', () => {
     assert.deepEqual(itemsViewsOf({ ZoteroPane: { libraryViews: [{ itemsView: null }, { itemsView: b }] } }), [b]);
     assert.deepEqual(itemsViewsOf({ ZoteroPane: { itemsView: null, libraryViews: [] } }), []);
     assert.deepEqual(itemsViewsOf({}), []);
-  });
-});
-
-describe('isLibraryTabEvent', () => {
-  const lib = { t1: { type: 'library' } };
-  const reader = { t1: { type: 'reader' } };
-
-  test('matches a library tab being added, selected or loaded', () => {
-    for (const event of ['add', 'select', 'load']) {
-      assert.equal(isLibraryTabEvent(event, 'tab', ['t1'], lib), true, event);
-    }
-  });
-
-  test('ignores reader tabs, closes and other notifier types', () => {
-    assert.equal(isLibraryTabEvent('select', 'tab', ['t1'], reader), false);
-    assert.equal(isLibraryTabEvent('close', 'tab', ['t1'], lib), false);
-    assert.equal(isLibraryTabEvent('add', 'item', ['t1'], lib), false);
-    assert.equal(isLibraryTabEvent('select', 'tab', ['t1'], undefined), false);
   });
 });
