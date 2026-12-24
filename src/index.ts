@@ -29,7 +29,7 @@ import { searchDialogWithVTable } from './ui/search-dialog-with-vtable';
 import { similarDocumentsWrapper } from './ui/similar-documents-wrapper';
 import { toolbarButton } from './ui/toolbar-button';
 import { shouldShowCollectionMenu } from './ui/collection-menu';
-import { PerWindowUI, hasLibraryView, isLibraryTabEvent } from './ui/per-window-ui';
+import { PerWindowUI, isMainWindowReady } from './ui/per-window-ui';
 import { itemTreeIndexColumn } from './ui/item-tree-column';
 import { preferencesManager } from './ui/preferences';
 import { identityFromItem, libraryKeyFromLocalID, localItemIDFromIdentity } from './core/identity-resolver';
@@ -841,7 +841,6 @@ class ZotSeekPlugin {
   private initialized = false;
   private indexing = false;
   private cleanupNotifierID: string | null = null;
-  private tabNotifierID: string | null = null;
 
   // Context menus, toolbar button and Tools-menu strings live in each main
   // window's DOM, so every window gets its own set (issue #70). A closure
@@ -865,6 +864,9 @@ class ZotSeekPlugin {
     onShutdown: () => this.onShutdown(),
     onMainWindowLoad: (win: Window) => this.onMainWindowLoad(win),
     onMainWindowUnload: (win: Window) => this.onMainWindowUnload(win),
+    // Zotero 11: each library tab has its own items toolbar, and none exists yet
+    // when onMainWindowLoad runs
+    onLibraryViewLoad: (win: Window) => toolbarButton.add(win),
     onPrefsEvent: (type: string, data: any) => this.onPrefsEvent(type, data),
   };
 
@@ -983,19 +985,7 @@ class ZotSeekPlugin {
     // Context menus, toolbar button and Tools-menu strings, in every main
     // window open now and in each one that loads later (issue #70)
     toolbarButton.registerToolsMenu();
-    this.windowUI.start(Z.getMainWindows().filter(hasLibraryView));
-
-    // Zotero 11 reports only a window's first library view to plugins, and
-    // every library tab has its own items toolbar, so later tabs are found
-    // through tab events instead
-    this.tabNotifierID = Z.Notifier.registerObserver({
-      notify: (event: string, type: string, ids: unknown[], extraData: any) => {
-        if (!isLibraryTabEvent(event, type, ids, extraData)) return;
-        for (const win of Z.getMainWindows().filter(hasLibraryView)) {
-          toolbarButton.add(win);
-        }
-      },
-    }, ['tab'], 'zotseek-library-tabs');
+    this.windowUI.start(Z.getMainWindows().filter(isMainWindowReady));
     this.logger.info('Window UI set up');
 
     // Register reader toolbar button
@@ -1459,9 +1449,6 @@ class ZotSeekPlugin {
         this.logger.info('Preference pane unloaded');
         preferencesManager.destroy();
         break;
-      case 'updateModeCards':
-        preferencesManager.updateModeCards();
-        break;
       default:
         break;
     }
@@ -1667,6 +1654,7 @@ class ZotSeekPlugin {
       Z.PreferencePanes.register({
         pluginID: this.info?.id || 'zotseek@zotero.org',
         src: `${this.info?.rootURI || 'chrome://zotseek/'}content/preferences.xhtml`,
+        scripts: [`${this.info?.rootURI || 'chrome://zotseek/'}content/preferences-pane.js`],
         label: getString('pref-title'),
         image: `${this.info?.rootURI || 'chrome://zotseek/'}content/icons/favicon.png`,
       });
@@ -3040,10 +3028,6 @@ class ZotSeekPlugin {
 
     // Remove the context menus and toolbar buttons from every main window
     const Z = getZotero();
-    if (this.tabNotifierID) {
-      Z?.Notifier.unregisterObserver(this.tabNotifierID);
-      this.tabNotifierID = null;
-    }
     this.windowUI.stop();
 
     // Unregister Tools menu and reader toolbar

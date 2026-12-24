@@ -43,7 +43,8 @@ export class ToolbarButton {
       const toolbars = doc.querySelectorAll('#zotero-items-toolbar, .zotero-items-toolbar');
 
       if (!toolbars.length) {
-        this.logger.warn('Could not find zotero-items-toolbar');
+        // Normal on Zotero 11 for a window with no library tab loaded yet
+        this.logger.debug('No items toolbar in this window yet');
         return;
       }
 

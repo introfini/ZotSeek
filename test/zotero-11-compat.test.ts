@@ -14,6 +14,10 @@ import path from 'node:path';
  * - hidden, collapsed, selected, disabled and checked are matched on presence
  *   alone, so checked="false" in markup means checked.
  * - A library tab's id is no longer always 'zotero-pane'.
+ * - Each library view has its own toolbar, and onMainWindowLoad runs before any
+ *   of them exists; only onLibraryViewLoad reports them.
+ * - chrome: documents get a CSP that blocks inline scripts and event handlers.
+ *   Zotero turns it off with a pref it has said it will drop.
  *
  * Node cannot run any of this, so the rules are pinned on the source text.
  */
@@ -64,5 +68,23 @@ describe('Zotero 11 compatibility guards', () => {
       });
     }
     assert.deepEqual(offenders, [], 'use ZoteroPane.selectItems() or Zotero_Tabs.selectedIsLibrary');
+  });
+
+  test('bootstrap.js forwards the library view hook', () => {
+    const code = codeLines(read('bootstrap.js')).join('\n');
+    assert.match(code, /function onLibraryViewLoad\(/);
+    assert.match(code, /hooks\.onLibraryViewLoad\(/);
+  });
+
+  test('no markup carries an inline script or event handler', () => {
+    const offenders: string[] = [];
+    for (const file of [...walk('content', '.xhtml'), ...walk('content', '.html')]) {
+      const markup = read(file).replace(/<!--[\s\S]*?-->/g, '');
+      for (const tag of markup.match(/<[a-zA-Z][^>]*>/g) || []) {
+        if (/\son[a-z]+\s*=/.test(tag)) offenders.push(`${file}: ${tag.slice(0, 80)}`);
+        if (/^<(html:)?script\b/.test(tag) && !/\ssrc\s*=/.test(tag)) offenders.push(`${file}: ${tag}`);
+      }
+    }
+    assert.deepEqual(offenders, [], 'attach the handler from a script file');
   });
 });
