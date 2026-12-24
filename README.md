@@ -733,7 +733,7 @@ Zotero's Add/Edit Citation dialog searches titles, creators and years. With ZotS
 1. Open the dialog from your word processor as usual, in **List** mode
 2. Type or paste the sentence
 3. If Zotero's own search matches nothing, a **Related passages** section lists up to 8 indexed papers close to the sentence, each with a passage from it
-4. Read the passage, then pick the paper as you would any other
+4. Read the passage, then pick a paper with the arrow keys and Enter, or with a click. Nothing in this section is selected for you, so Enter alone cites nothing
 
 A paper that is close in meaning does not necessarily support your sentence: it can be on the same subject and say something else, or the opposite. The passage is there so you can check.
 

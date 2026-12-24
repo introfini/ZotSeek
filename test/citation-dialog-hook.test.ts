@@ -64,6 +64,20 @@ const element = (more: object) => ({
   addEventListener() {},
 });
 
+/** A row of the list. Its id is the item's, as in Zotero. */
+const rowOf = (id: number) => {
+  const classes = new Set<string>(['item']);
+  return element({
+    id,
+    classes,
+    classList: {
+      add: (...names: string[]) => { for (const name of names) classes.add(name); },
+      remove: (...names: string[]) => { for (const name of names) classes.delete(name); },
+      contains: (name: string) => classes.has(name),
+    },
+  });
+};
+
 function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
   const spinner: string[] = [];
   const redraws: any[] = [];
@@ -75,10 +89,13 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
   const ends: string[] = [];
   let resizing = 0;
   const waiting = new Set<any>();
-  const lists: Record<string, { sections: any[]; line: ListMessage; selected: number | null }> = {
-    list: { sections: [], line: null, selected: null },
-    library: { sections: [], line: null, selected: null },
+  const lists: Record<string, { sections: any[]; line: ListMessage }> = {
+    list: { sections: [], line: null },
+    library: { sections: [], line: null },
   };
+  const rowsIn = (type: string): any[] => lists[type].sections.flatMap((s) => s.nodes);
+  const allRows = () => [...rowsIn('list'), ...rowsIn('library')];
+  const selectedRows = () => allRows().filter((row) => row.classes.has('selected'));
 
   /** How much the list has in it; the rest of the window takes 50. */
   const listHeight = () =>
@@ -195,6 +212,10 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
           count: group.length, // the header has it
           // What a fragment holds goes in, and the fragment does not
           nodes: nodes.flatMap((n) => (n.isFragment ? n.children : [n])),
+          querySelectorAll(selector: string) {
+            assert.equal(selector, '.item.selected');
+            return section.nodes.filter((n: any) => n.classes.has('selected'));
+          },
           remove() { list.sections = list.sections.filter((s) => s !== section); },
         };
         sections.push(section);
@@ -202,19 +223,40 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
       await hold;
       if (dialog.redrawError) throw dialog.redrawError;
       const list = lists[this.type];
-      const ids = sections.flatMap((s) => s.nodes.map((n: any) => n.id));
+      const { document } = win;
+      const focused = allRows().includes(document.activeElement) ? document.activeElement : null;
+      const wereSelected = selectedRows();
       list.sections = sections;
       list.line = null;
-      if (retainItemsState) list.selected = ids.includes(list.selected) ? list.selected : null;
+      if (focused && !allRows().includes(focused)) document.activeElement = document.body;
+      if (retainItemsState) {
+        const again = (old: any) => allRows().find((row) => row.id === old.id);
+        if (focused) again(focused)?.focus();
+        for (const old of wereSelected) {
+          const row = again(old);
+          row?.classes.add('selected');
+          if (old.classes.has('current')) row?.classes.add('current');
+        }
+      }
       // Zotero 8 selects the first row wherever the focus is
-      else if (version === 8 || bubbleInput.contains(win.document.activeElement)) list.selected = ids[0] ?? null;
-      else list.selected = null;
+      else if (version === 8 || bubbleInput.contains(document.activeElement)) this.markPreSelected();
+      if (document.activeElement === document.body && focused) bubbleInput.refocusInput();
       if (!skipWindowResize) this.resizeWindow();
     }
 
     async createItemNode(i: Item, _index: number | null): Promise<any> {
       if (dialog.undrawable.has(i.id)) throw new Error(`item ${i.id} not loaded`);
-      return element({ id: i.id });
+      const row: any = rowOf(i.id);
+      row.focus = () => { win.document.activeElement = row; };
+      return row;
+    }
+
+    markPreSelected() {
+      for (const row of selectedRows()) row.classList.remove('selected', 'current');
+      const first = rowsIn(win.currentLayout.type)[0];
+      if (!first || !(SearchHandler.searchValue.length > 0 || !inCitation.length)) return;
+      first.classes.add('current');
+      selectRows(first);
     }
 
     async search(value: string, { skipDebounce = false } = {}) {
@@ -305,6 +347,76 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
         }, dialog.startsAfter);
       });
       if (version === 11) await animation;
+    }
+  }
+
+  function selectRows(from: any, to: any = from) {
+    const rows = allRows();
+    for (const row of rows) row.classList.remove('selected', 'selected-first', 'selected-last');
+    if (!from) return;
+    const [start, end] = [rows.indexOf(from), rows.indexOf(to)].sort((a, b) => a - b);
+    for (const row of rows.slice(start, end + 1)) row.classes.add('selected');
+    rows[start].classes.add('selected-first');
+    rows[end].classes.add('selected-last');
+  }
+
+  // Zotero's own handling of the keyboard and of clicks, for List mode
+  let multiselectStart: any = null;
+  const accept = () => { win.accepted = true; };
+  const cite = (rows: any[]) =>
+    win.IOManager.addItemsToCitation(rows.map((row) => SearchHandler.getItem(String(row.id))));
+
+  function navigate(current: any, forward: boolean, shouldFocus: boolean, multiSelect: boolean) {
+    const rows = rowsIn('list');
+    const at = rows.indexOf(current);
+    const next = rows[at < 0 ? 0 : at + (forward ? 1 : -1)];
+    if (!next) return;
+    if (shouldFocus) next.focus();
+    current?.classes.delete('current');
+    next.classes.add('current');
+    if (!multiSelect) multiselectStart = null;
+    else if (!rows.includes(multiselectStart)) multiselectStart = current || next;
+    selectRows(multiselectStart ?? next, next);
+  }
+
+  function clickRow(row: any, { shift = false, cmd = false } = {}) {
+    if (cmd) row.classes[row.classes.has('selected') ? 'delete' : 'add']('selected');
+    else if (shift) {
+      const rows = rowsIn('list');
+      selectRows(rows.find((r) => r.classes.has('selected')) ?? rows[0], row);
+    }
+    else cite(row.classes.has('selected') ? selectedRows() : [row]);
+  }
+
+  function keydown(key: 'Enter' | 'ArrowDown' | 'ArrowUp' | 'Tab', { shift = false, cmd = false } = {}) {
+    const active = win.document.activeElement;
+    const rows = rowsIn('list');
+    const inField = bubbleInput.contains(active);
+    const current = rows.find((row) => row.classes.has('current')) ?? null;
+    if (key === 'Enter') {
+      if (cmd) accept();
+      else if (rows.includes(active)) clickRow(active);
+      else if (!inField) accept();
+      else if (selectedRows().length) cite(selectedRows());
+      else if (!field.value.length) accept();
+    }
+    else if (key === 'Tab') {
+      if (!inField) throw new Error('only from the field');
+      if (current) current.focus();
+      else navigate(null, true, true, false);
+    }
+    else if (inField) {
+      const down = key === 'ArrowDown';
+      if (current && current === rows[0] && !down && !shift) {
+        selectRows(null);
+        current.classes.delete('current');
+        multiselectStart = null;
+      }
+      else if (current || down) navigate(current, down, false, shift);
+    }
+    else if (rows.includes(active)) {
+      if (key === 'ArrowUp' && active === rows[0] && !shift) bubbleInput.refocusInput();
+      else navigate(active, key === 'ArrowDown', true, shift);
     }
   }
 
@@ -420,6 +532,18 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
       await drain();
     },
     sections: () => lists.list.sections.map((s) => s.key),
+    async press(...args: Parameters<typeof keydown>) {
+      keydown(...args);
+      await drain();
+    },
+    /** A click on the row of this item, with the keys held. */
+    async click(id: number, keys = {}) {
+      clickRow(rowsIn('list').find((row) => row.id === id), keys);
+      await drain();
+    },
+    /** The items Enter in the field would cite, and the one the arrows go on from. */
+    selected: (): number[] => selectedRows().map((row) => row.id),
+    current: (): number | null => allRows().find((row) => row.classes.has('current'))?.id ?? null,
     ours: (): number[] | null =>
       lists.list.sections.find((s) => s.key === GROUP_KEY)?.nodes.map((n: any) => n.id) ?? null,
     nodes: () => lists.list.sections.flatMap((s) => s.nodes),
@@ -875,24 +999,6 @@ describe('what the list shows', () => {
     assert.equal(dialog.list.line, null);
   });
 
-  test('the first result is ready for Enter only while the person is in the field', async () => {
-    const inField = fakeDialog();
-    hook(inField, { [SENTENCE]: hits(4, 5) });
-    await inField.type(SENTENCE);
-    assert.equal(inField.list.selected, 4);
-
-    const elsewhere = fakeDialog({ version: 8 });
-    const answer = deferred<RelatedHit[]>();
-    hook(elsewhere, { [SENTENCE]: answer.promise });
-    await elsewhere.type(SENTENCE);
-    await elsewhere.resized();
-    elsewhere.win.document.activeElement = {};
-    answer.resolve(hits(4, 5));
-    await drain();
-    assert.deepEqual(elsewhere.ours(), [4, 5]);
-    assert.equal(elsewhere.list.selected, null);
-  });
-
   test('the window fits the line, also when the same text is searched again', async () => {
     const dialog = fakeDialog();
     hook(dialog, { [SENTENCE]: [] });
@@ -928,6 +1034,190 @@ describe('what the list shows', () => {
     await dialog.resized();
     assert.equal(dialog.list.line, 'empty');
     assert.equal(dialog.win.height, 300);
+  });
+});
+
+describe('what is selected', () => {
+  const VERSIONS = [8, 9, 11] as const;
+
+  /** The marks a row of ours has that Zotero gave it, not the person. */
+  const marks = (dialog: Dialog) =>
+    dialog.nodes().flatMap((n) => [...n.classes].filter((name) => name !== 'item').map((name) => `${n.id} ${name}`));
+
+  async function withOurs(version: 8 | 9 | 11, ...ids: number[]) {
+    const dialog = fakeDialog({ version });
+    const hooked = hook(dialog, { [SENTENCE]: hits(...ids) });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.ours(), ids);
+    return { dialog, ...hooked };
+  }
+
+  for (const version of VERSIONS) {
+    describe(`Zotero ${version}`, () => {
+      test('no row of ours is, as our results arrive', async () => {
+        const { dialog, calls } = await withOurs(version, 4, 5);
+        assert.deepEqual(marks(dialog), []);
+        assert.deepEqual(calls.errors, []);
+
+        const elsewhere = fakeDialog({ version });
+        const answer = deferred<RelatedHit[]>();
+        hook(elsewhere, { [SENTENCE]: answer.promise });
+        await elsewhere.type(SENTENCE);
+        await elsewhere.resized();
+        elsewhere.win.document.activeElement = {};
+        answer.resolve(hits(4, 5));
+        await drain();
+        assert.deepEqual(elsewhere.ours(), [4, 5]);
+        assert.deepEqual(marks(elsewhere), []);
+      });
+
+      const later: Record<string, (dialog: Dialog) => Promise<unknown>> = {
+        'Zotero refreshes the list': (dialog) => dialog.listLayout.refreshItemsList(),
+        'the focus comes back to the field': (dialog) => dialog.refocus(),
+        'a paper is removed from the citation': async (dialog) => {
+          dialog.inCitation.push(9);
+          await dialog.listLayout.refreshItemsList();
+          dialog.inCitation.pop();
+          await dialog.listLayout.refreshItemsList();
+        },
+        'the dialog goes to Library and back to List': async (dialog) => {
+          await dialog.mode('library');
+          await dialog.mode('list');
+        },
+        'the dialog goes to notes and back to citing': async (dialog) => {
+          dialog.win.DIALOG_STATE.type = 'add-note';
+          await dialog.refocus();
+          assert.equal(dialog.ours(), null);
+          dialog.win.DIALOG_STATE.type = 'citation';
+          await dialog.refocus();
+        },
+      };
+      for (const [when, act] of Object.entries(later)) {
+        test(`none is after ${when}`, async () => {
+          const { dialog } = await withOurs(version, 4, 5);
+          await dialog.resized();
+          await act(dialog);
+          await dialog.resized();
+          assert.deepEqual(dialog.ours(), [4, 5]);
+          assert.deepEqual(marks(dialog), []);
+        });
+      }
+
+      test('Enter with none chosen changes nothing, however often', async () => {
+        const { dialog } = await withOurs(version, 4, 5);
+        for (let i = 0; i < 3; i++) await dialog.press('Enter');
+        assert.deepEqual(dialog.added, []);
+        assert.equal(dialog.win.accepted, undefined);
+        assert.equal(dialog.field.value, SENTENCE);
+        assert.deepEqual(dialog.ours(), [4, 5]);
+        await dialog.press('Enter', { cmd: true });
+        assert.deepEqual(dialog.added, []);
+        assert.equal(dialog.win.accepted, true);
+      });
+
+      test('an Enter pressed for Zotero\'s search does not cite what we find just then', async () => {
+        const dialog = fakeDialog({ version });
+        const answer = deferred<RelatedHit[]>();
+        hook(dialog, { [SENTENCE]: answer.promise });
+        await dialog.type(SENTENCE);
+        await dialog.press('Enter');
+        answer.resolve(hits(4, 5));
+        await drain();
+        await dialog.press('Enter');
+        assert.deepEqual(dialog.ours(), [4, 5]);
+        assert.deepEqual(dialog.added, []);
+        assert.equal(dialog.win.accepted, undefined);
+      });
+
+      test('Down reaches our first row, Enter cites it, and the next is not selected then', async () => {
+        const { dialog } = await withOurs(version, 4, 5, 6);
+        await dialog.press('ArrowDown');
+        assert.deepEqual([dialog.selected(), dialog.current()], [[4], 4]);
+        await dialog.press('ArrowDown');
+        assert.deepEqual([dialog.selected(), dialog.current()], [[5], 5]);
+        await dialog.press('ArrowUp');
+        assert.deepEqual([dialog.selected(), dialog.current()], [[4], 4]);
+        await dialog.press('ArrowUp');
+        assert.deepEqual([dialog.selected(), dialog.current()], [[], null]);
+        await dialog.press('Enter');
+        assert.deepEqual(dialog.added, []);
+        await dialog.press('ArrowDown');
+        await dialog.press('Enter');
+        assert.deepEqual(dialog.added, [{ ids: [4], typed: '' }]);
+        assert.deepEqual(dialog.ours(), [5, 6]);
+        assert.deepEqual(marks(dialog), []);
+      });
+
+      test('Tab reaches our first row too, and Up goes back to the field', async () => {
+        const { dialog } = await withOurs(version, 4, 5);
+        await dialog.press('ArrowUp');
+        assert.deepEqual(dialog.selected(), []);
+        await dialog.press('Tab');
+        assert.equal(dialog.win.document.activeElement.id, 4);
+        assert.deepEqual(dialog.selected(), [4]);
+        await dialog.press('ArrowUp');
+        assert.equal(dialog.win.document.activeElement, dialog.field);
+        await dialog.press('Tab');
+        await dialog.press('Enter');
+        assert.deepEqual(dialog.added.map((a) => a.ids), [[4]]);
+      });
+
+      test('a click cites the row clicked, and Cmd-clicks only those clicked', async () => {
+        const one = await withOurs(version, 4, 5, 6);
+        await one.dialog.click(5);
+        assert.deepEqual(one.dialog.added.map((a) => a.ids), [[5]]);
+        assert.deepEqual(marks(one.dialog), []);
+
+        const two = await withOurs(version, 4, 5, 6);
+        await two.dialog.click(5, { cmd: true });
+        await two.dialog.click(6, { cmd: true });
+        await two.dialog.press('Enter');
+        assert.deepEqual(two.dialog.added.map((a) => a.ids), [[5, 6]]);
+      });
+
+      test('what the person selects in ours survives a redraw that keeps the state', async () => {
+        const { dialog } = await withOurs(version, 4, 5, 6);
+        await dialog.press('ArrowDown');
+        await dialog.listLayout.refreshItemsList({ retainItemsState: true });
+        assert.deepEqual([dialog.selected(), dialog.current()], [[4], 4]);
+        await dialog.press('ArrowDown', { shift: true });
+        await dialog.listLayout.refreshItemsList({ retainItemsState: true });
+        assert.deepEqual([dialog.selected(), dialog.current()], [[4, 5], 5]);
+        await dialog.click(6, { shift: true });
+        await dialog.listLayout.refreshItemsList({ retainItemsState: true });
+        assert.deepEqual(dialog.selected(), [4, 5, 6]);
+      });
+
+      test('the first row of Zotero\'s own is, and Enter cites it', async () => {
+        const dialog = fakeDialog({ version });
+        dialog.matches[OTHER] = { open: [item(1)], found: [item(2)] };
+        hook(dialog, { [SENTENCE]: hits(4, 5) });
+        await dialog.type(SENTENCE);
+        await dialog.type(OTHER);
+        assert.deepEqual(marks(dialog), ['1 current', '1 selected', '1 selected-first', '1 selected-last']);
+        await dialog.press('Enter');
+        assert.deepEqual(dialog.added, [{ ids: [1], typed: OTHER }]);
+      });
+    });
+  }
+
+  test('a failure to clear it is reported, and the results stay', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { calls } = hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    const { getElementById } = dialog.win.document;
+    dialog.win.document.getElementById = (id: string) => {
+      if (id === `list-${GROUP_KEY}-items`) throw new Error('no section');
+      return getElementById(id);
+    };
+    answer.resolve(hits(4, 5));
+    await drain();
+    assert.deepEqual(dialog.ours(), [4, 5]);
+    assert.deepEqual(calls.errors, ['no section']);
+    assert.equal(dialog.list.line, null);
+    await dialog.listLayout.refreshItemsList(); // and Zotero's own does not fail
+    assert.deepEqual(calls.errors, ['no section', 'no section']);
   });
 });
 

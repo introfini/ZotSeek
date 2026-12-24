@@ -683,6 +683,7 @@ The dialog is Zotero's own window with no plugin API. `src/ui/citation-dialog-ho
 
 - It first checks that every member it uses exists. If one is missing, the dialog is left alone.
 - Zotero's method runs first, and an error in ours leaves Zotero's results as they are.
+- Zotero selects the first row of the list for Enter to cite. In our section that selection is cleared as the list is drawn, because the results can arrive just as Enter is pressed. Zotero's own rows keep it.
 - A paper picked from our section does not take a locator from the typed text, which would read "chapter 5" in a sentence as the locator of the citation.
 - Stopping the plugin removes the overrides from open dialogs.
 

@@ -322,10 +322,28 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       drawLine(); // the list is as it was, with a line that may be out of date
       fitWindow();
       throw error;
+    } finally {
+      // No key press gets in between. With retainItemsState the selection is the person's.
+      if (section.rows.length && !options?.retainItemsState) clearPreselection();
     }
     // One of ours that has not ended can undo what Zotero's has measured
     if (resizes) fitDue = held || ourResizes.size > 0;
     void safely('redraw', () => afterRedraw(number, options, section, startedByUs));
+  }
+
+  /**
+   * Zotero selects the first row for Enter to cite. An Enter pressed before our
+   * results came must not cite one of them, so in our section only the person selects.
+   */
+  function clearPreselection(): void {
+    try {
+      const section = win.document.getElementById(SECTION_ID);
+      for (const row of section?.querySelectorAll('.item.selected') ?? []) {
+        row.classList.remove('selected', 'current', 'selected-first', 'selected-last');
+      }
+    } catch (error) {
+      report('clearPreselection', error);
+    }
   }
 
   /** Zotero's node with the passage. Never rejects: that would end Zotero's redraw, and its search. */
@@ -383,7 +401,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     void safely('redraw', async () => {
       if (!listIsOpen()) return;
       const { document } = win;
-      // Without retainItemsState Zotero selects the first row, for Enter to pick
+      // Without retainItemsState Zotero selects the first row of its own, for Enter to pick
       const inField = document.getElementById('bubble-input').contains(document.activeElement);
       await drawList(options ?? (inField ? {} : { retainItemsState: true }), true);
     });
