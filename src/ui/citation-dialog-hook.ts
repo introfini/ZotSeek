@@ -20,6 +20,7 @@ export const GROUP_KEY = 'zotseek';
 
 const SECTION_ID = `list-${GROUP_KEY}-items`;
 const MAX_SHOWN = 8;
+/** Zotero starts a resize 10 ms after measuring; past this it has begun. */
 const RESIZE_DELAY_MS = 20;
 const ZOTERO_RESULTS = ['found', 'open', 'selected', 'cited'];
 
@@ -58,6 +59,8 @@ interface Row {
 /** Our search for one text, from its start until Zotero has searched for another. */
 interface Search {
   text: string;
+  /** Until its outcome is known. */
+  pending: boolean;
   message: ListMessage;
   rows: Row[];
 }
@@ -120,6 +123,9 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
   let current: Search | null = null;
   let zoteroSearches = 0;
 
+  // The text Zotero's search on the list was given, while it runs
+  let typed: string | null = null;
+
   // Our section in the redraw that started last
   let shown = NO_SECTION;
 
@@ -127,6 +133,10 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
   let lastStarted = 0;
   let lastDrawn = 0;
   let lastDrawnOptions: any;
+
+  // The window does not have the height of what the list shows, and Zotero will
+  // not give it that: we held its resize, or changed the list ourselves
+  let fitDue = false;
 
   // Our resizes that have not ended, each as the layout it was asked of
   const ourResizes = new Set<any>();
@@ -164,6 +174,40 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     }
   }
 
+  /** Whether we search for the text, or will once Zotero has. Never throws: Zotero's redraws ask. */
+  function awaitsOutcome(): boolean {
+    try {
+      if (!isActive() || zoteroMatched()) return false;
+      if (current?.text === SearchHandler.searchValue) return current!.pending;
+      return typed !== null && looksLikeStatement(typed);
+    } catch (error) {
+      report('awaitsOutcome', error);
+      return false;
+    }
+  }
+
+  /**
+   * Gives the window its height, if that is due, once the list shows what it is
+   * going to: the window would otherwise move at every pause in the typing, down
+   * to an empty list and up again for our results. Whatever this waits for ends
+   * by asking again. Until then the window only makes room for the line.
+   */
+  function fitWindow(): void {
+    if (win.closed) return;
+    // Zotero 10 and 11 start no resize when the window already fits, and it may
+    // only fit until a resize of Zotero's that has just measured starts
+    win.setTimeout(() => void safely('resizeWindow', async () => {
+      await Helpers?.smoothResizingPromise;
+      if (!fitDue || !listIsOpen()) return;
+      if (typed !== null || lastDrawn < lastStarted || awaitsOutcome()) {
+        const list = win.document.getElementById('list-layout-wrapper');
+        if (!visibleSearch()?.message || list?.scrollHeight <= list?.clientHeight) return;
+      }
+      fitDue = false;
+      await resizeWindow();
+    }), RESIZE_DELAY_MS);
+  }
+
   /**
    * Fits the window to the list, without the end of Zotero's resize: from Zotero 9
    * on that puts the caret at the end of the text field, and ours can come
@@ -185,6 +229,8 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       },
     });
     ourResizes.add(layout);
+    // The last one comes when Zotero has its own method back, and needs ours to begin
+    if (unhooked) win.setTimeout(overrideSmoothResize(), RESIZE_DELAY_MS);
     try {
       await layout.resizeWindow();
     } catch (error) {
@@ -219,12 +265,27 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     }
   }
 
+  /** Has our resizes end with endResize(). */
+  const overrideSmoothResize = () => override(Helpers, 'smoothResize', (original) => function (
+    this: any,
+    width: number,
+    height: number,
+    { onComplete, ...rest }: any = {}
+  ) {
+    return original.call(this, width, height, {
+      ...rest,
+      // With none of ours running, Zotero's is not touched
+      onComplete: onComplete && (() => (ourResizes.size ? endResize(onComplete) : onComplete())),
+    });
+  });
+
   /** Zotero's redraw of the list, then our line. Rejects only when Zotero's does. */
   async function drawList(options?: any, startedByUs = false): Promise<void> {
     const number = ++lastStarted;
-    // Zotero measures the list as its redraw ends, before our line is back in
-    // it, and that size would win over one measured after. So its resize waits.
-    const resizeAfter = !options?.skipWindowResize && (startedByUs || !!visibleSearch()?.message);
+    // Zotero measures the list as its redraw ends, before our line is back in it
+    // and before we have searched. So where we have a say, its resize is held.
+    const resizes = !options?.skipWindowResize;
+    const held = resizes && (startedByUs || !!visibleSearch()?.message || awaitsOutcome());
     let section = NO_SECTION;
     // Redraws overlap, so each knows its own rows. One without any is Zotero's alone.
     const layout = !visibleSearch()?.rows.length ? listLayout : Object.create(listLayout, {
@@ -237,16 +298,19 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     });
     const zoteros = zoteroRefresh.call(
       layout,
-      resizeAfter ? { ...options, skipWindowResize: true } : options
+      held ? { ...options, skipWindowResize: true } : options
     );
     section = shown; // the groups are read before Zotero's first await
     try {
       await zoteros;
     } catch (error) {
+      lastDrawn = Math.max(lastDrawn, number); // fitWindow() waits for it no longer
       drawLine(); // the list is as it was, with a line that may be out of date
+      fitWindow();
       throw error;
     }
-    void safely('redraw', () => afterRedraw(number, options, section, resizeAfter));
+    if (resizes) fitDue = held;
+    void safely('redraw', () => afterRedraw(number, options, section));
   }
 
   /** Zotero's node with the passage. Never rejects: that would end Zotero's redraw, and its search. */
@@ -275,12 +339,12 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     return message;
   }
 
-  function afterRedraw(number: number, options: any, { search, rows }: Section, resizeAfter: boolean): void {
+  function afterRedraw(number: number, options: any, { search, rows }: Section): void {
     // The text can have changed, or Zotero found a match, while it was being drawn
     if (search && (search !== visibleSearch() || rows.every((row) => row.failed))) {
       win.document.getElementById(SECTION_ID)?.remove();
     }
-    const message = drawLine();
+    drawLine();
 
     if (number < lastDrawn) {
       // A newer redraw ended first and this one has just replaced it. Nothing in
@@ -295,15 +359,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       redraw(options);
       return;
     }
-    if (resizeAfter || (message && !options?.skipWindowResize)) {
-      // Zotero 10 and 11 start a resize 10 ms after measuring, and start none when
-      // the window already fits. Right after Zotero's search the window may only
-      // fit until its own resize starts, and our line would be cut off.
-      // Once unhooked ours would move the focus, so the next is left to Zotero.
-      win.setTimeout(() => {
-        if (!unhooked && listIsOpen()) void safely('resizeWindow', resizeWindow);
-      }, RESIZE_DELAY_MS);
-    }
+    fitWindow();
   }
 
   function redraw(options?: any): void {
@@ -317,13 +373,14 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
   }
 
   /** Records what a search has to show, null to forget it, and redraws if that is on screen. */
-  function update(search: Search, next: Pick<Search, 'message' | 'rows'> | null): void {
+  function update(search: Search, next: Omit<Search, 'text'> | null): void {
     if (search !== current) return;
     const visible = visibleSearch() === search;
     const hadContent = search.message || search.rows.length;
     if (next) Object.assign(search, next);
     else current = null;
     if (visible && (hadContent || next?.message || next?.rows.length)) redraw();
+    else fitWindow();
   }
 
   /** The passage is built here and not in createItemNode(), where Zotero would wait for it. */
@@ -345,13 +402,13 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
         return;
       }
       if (search !== current) return;
-      update(search, { message: 'searching', rows: [] });
+      update(search, { pending: true, message: 'searching', rows: [] });
 
       const libraryIDs = win.arguments?.[0]?.wrappedJSObject?.filterLibraryIDs ?? null;
       const hits = await deps.find(text, libraryIDs);
       if (search !== current) return;
       const rows = await Promise.all((hits ?? []).map(toRow));
-      update(search, { message: hits?.length === 0 ? 'empty' : null, rows });
+      update(search, { pending: false, message: hits?.length === 0 ? 'empty' : null, rows });
     } catch (error) {
       report('search', error);
       update(search, null);
@@ -370,7 +427,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     if (current?.text === text && !matched) return;
     current = null;
     if (matched || !looksLikeStatement(value)) return;
-    const search: Search = { text, message: null, rows: [] };
+    const search: Search = { text, pending: true, message: null, rows: [] };
     current = search;
     void safely('search', () => run(search, value));
   }
@@ -383,9 +440,24 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
   const restores = [
     override(listLayout, 'search', (original) => async function (this: any, value: string, ...rest: any[]) {
       const number = ++zoteroSearches;
-      await original.call(this, value, ...rest);
-      // An overtaken search returns early, with the newer one still to come
-      if (number === zoteroSearches) void safely('search', () => afterZoteroSearch(value));
+      // Zotero takes what we show off the list, and may then fail before it resizes
+      const before = visibleSearch();
+      if (before?.message || before?.rows.length) fitDue = true;
+      typed = value;
+      let searched = false;
+      try {
+        await original.call(this, value, ...rest);
+        searched = true;
+      } finally {
+        // An overtaken search returns early, with the newer one still to come
+        if (number === zoteroSearches) {
+          typed = null;
+          void safely('search', () => {
+            if (searched) afterZoteroSearch(value);
+            fitWindow();
+          });
+        }
+      }
     }),
 
     override(listLayout, 'refreshItemsList', () => (options?: any) => drawList(options)),
@@ -430,17 +502,16 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     override(IOManager, 'addItemsToCitation', (original) => function (this: any, items: any, ...rest: any[]) {
       if (!includesOurs(items)) return original.call(this, items, ...rest);
 
-      // Emptied only when Zotero asks for the field. The retraction warning comes
-      // before that, and the focus coming back from it searches for what the field has.
-      let field: any = null;
-      let text = '';
+      // Emptied each time the field is asked for, and only for the code that asks.
+      // The retraction warning opens in here: a resize that ends meanwhile asks for
+      // the field too, and the focus coming back searches for what the field has.
       const bubbleInput = win.document.getElementById('bubble-input');
       const restore = override(bubbleInput, 'getCurrentInput', (getCurrentInput) => function (this: any) {
         const input = getCurrentInput.call(this);
-        if (input && !field) {
-          field = input;
-          text = input.value;
+        if (input?.value) {
+          const text = input.value;
           input.value = '';
+          void Promise.resolve().then(() => { input.value = text; });
         }
         return input;
       });
@@ -449,25 +520,11 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
         return original.call(this, items, ...rest);
       } finally {
         restore();
-        if (field) field.value = text;
       }
     }),
   ];
 
-  if (resizeMovesFocus) {
-    restores.push(override(Helpers, 'smoothResize', (original) => function (
-      this: any,
-      width: number,
-      height: number,
-      { onComplete, ...rest }: any = {}
-    ) {
-      return original.call(this, width, height, {
-        ...rest,
-        // With none of ours running, Zotero's is not touched
-        onComplete: onComplete && (() => (ourResizes.size ? endResize(onComplete) : onComplete())),
-      });
-    }));
-  }
+  if (resizeMovesFocus) restores.push(overrideSmoothResize());
 
   return () => {
     if (unhooked) return;
@@ -475,6 +532,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     current = null;
     shown = NO_SECTION;
     for (const restore of restores) restore();
+    fitDue = true;
     redraw();
   };
 }
