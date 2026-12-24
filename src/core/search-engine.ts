@@ -41,6 +41,14 @@ export interface SearchResult {
   noteKey?: string;            // Key of the child note the matched chunk came from
 }
 
+/** Decides whether a passage competes in a search. */
+export type CandidateFilter = (candidate: {
+  itemPk: number;
+  itemId?: number;
+  libraryKey: string;
+  textSource: TextSourceType;
+}) => boolean;
+
 export interface SearchOptions {
   topK?: number;
   minSimilarity?: number;
@@ -54,9 +62,15 @@ export interface SearchOptions {
    * server-backed model.
    */
   queryEmbedding?: Float32Array;
+  /**
+   * Applied to passages before the best one per paper is chosen, so a paper
+   * whose excluded passage matches best is still judged by its other ones.
+   * Honoured by search() only, not by the similar-documents methods.
+   */
+  candidateFilter?: CandidateFilter;
 }
 
-const DEFAULT_OPTIONS: Required<Omit<SearchOptions, 'libraryId' | 'excludeItemIds' | 'queryEmbedding'>> = {
+const DEFAULT_OPTIONS: Required<Omit<SearchOptions, 'libraryId' | 'excludeItemIds' | 'queryEmbedding' | 'candidateFilter'>> = {
   topK: 20,
   minSimilarity: 0.3,
   returnAllChunks: false,
@@ -78,6 +92,17 @@ interface ItemSimilarity {
   pageNumber?: number;
   paragraphIndex?: number;
   noteKey?: string;
+}
+
+/**
+ * The passages that can be scored: a stored vector that could not be read is
+ * empty, and counts neither as a score nor as a paper.
+ */
+function scorablePassages<T extends Parameters<CandidateFilter>[0] & { embedding: Float32Array }>(
+  passages: T[],
+  candidateFilter?: CandidateFilter
+): T[] {
+  return passages.filter(p => p.embedding.length > 0 && (!candidateFilter || candidateFilter(p)));
 }
 
 export class SearchEngine {
@@ -155,6 +180,10 @@ export class SearchEngine {
       );
     }
 
+    if (opts.candidateFilter) {
+      embeddings = embeddings.filter(opts.candidateFilter);
+    }
+
     // Compute results: either all chunks or MaxSim aggregation
     let results: SearchResult[];
     if (opts.returnAllChunks) {
@@ -179,6 +208,32 @@ export class SearchEngine {
     this.logger.info(`Found ${topResults.length} results in ${searchTime}ms`);
 
     return topResults;
+  }
+
+  /**
+   * The highest similarity any passage reaches for a query, or null when no
+   * passage competes.
+   */
+  async bestSimilarity(query: string, candidateFilter?: CandidateFilter): Promise<number | null> {
+    return trackSearch(async () => {
+      const queryFloat32 = await this.embedQueryNormalized(query);
+      const passages = scorablePassages(await this.loadCandidateEmbeddings(), candidateFilter);
+
+      let best: number | null = null;
+      for (const passage of passages) {
+        const similarity = this.dotProductFloat32(queryFloat32, passage.embedding);
+        if (best === null || similarity > best) best = similarity;
+      }
+      return best;
+    });
+  }
+
+  /** How many papers have at least one passage that competes. */
+  async countPapers(candidateFilter?: CandidateFilter): Promise<number> {
+    return trackSearch(async () => {
+      const passages = scorablePassages(await this.loadCandidateEmbeddings(), candidateFilter);
+      return new Set(passages.map(p => p.itemPk)).size;
+    });
   }
 
   /**
