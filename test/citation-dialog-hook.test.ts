@@ -110,6 +110,12 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
 
   class CitationDialogHelpers {
     smoothResizingPromise = Promise.resolve();
+    // Zotero's, for two of its labels and numbers only
+    extractLocator(text: string) {
+      const found = /(?:^| )((?:chapter|chap\.?|page|p\.?)\s*\d+(?:[\s,-:]+\d+)*)\s*$/i.exec(text)
+        ?? /(:\s*\d+(?:[\s,-]*\d*)*)$/.exec(text.trim());
+      return found && { fullLocatorString: found[1] };
+    }
   }
   // Zotero 8 has no animation
   class AnimatingHelpers extends CitationDialogHelpers {
@@ -131,7 +137,15 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
     searchValue = '';
     searching = false;
     results: Required<Matches> = { found: [], open: [], selected: [], cited: [] };
-    setSearchValue(text: string) { this.searchValue = text.trim(); }
+    setSearchValue(text: string) { this.searchValue = this.cleanSearchQuery(text); }
+    // Zotero's, in English, without its cases for an ISBN, a DOI and a very short text
+    cleanSearchQuery(text: string) {
+      return text.replace(/[()]/g, '').replace(/[&,.;]/g, '')
+        .replace(' and ', ' ') // the first one only
+        .replace(/ et al(?:.\s*|\s+|$)/g, ' ')
+        .trim()
+        .replace(/:\s*$/, '');
+    }
     getItem(id: string) {
       const own = Object.values(this.results).flat().find((i) => i.id === parseInt(id));
       return own || (version === 8 ? null : item(parseInt(id)));
@@ -387,7 +401,10 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
     /** What a person does: type, and wait for Zotero's own search. */
     async type(text: string) {
       field.value = text;
-      await listLayout.search(text);
+      let query = SearchHandler.cleanSearchQuery(text);
+      const locator = Helpers.extractLocator(query);
+      if (locator) query = query.replace(locator.fullLocatorString, '');
+      if (query !== SearchHandler.searchValue) await listLayout.search(query);
       await drain();
     },
     async refocus() {
@@ -494,6 +511,7 @@ describe('when our search runs', () => {
     test(`"${text}" is not a statement`, async () => {
       const dialog = fakeDialog();
       const { calls } = hook(dialog, { [text]: hits(7) });
+      await dialog.type('doe'); // Zotero does not search for the text it has
       await dialog.type(text);
       assert.deepEqual(calls.find, []);
       assert.deepEqual(calls.messages, [null]);
@@ -538,6 +556,124 @@ describe('when our search runs', () => {
     const second = hook(free);
     await free.type(SENTENCE);
     assert.deepEqual(second.calls.find, [[SENTENCE, null]]);
+  });
+});
+
+describe('the text we search for', () => {
+  const TYPED = 'It is essential to combine trust, reliance and use, and to measure (all) of them.';
+  const CLEANED = 'It is essential to combine trust reliance use and to measure all of them';
+
+  /** What reaches find when this is typed, and what went wrong. */
+  async function found(text: string, change: (dialog: Dialog) => void = () => {}) {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog);
+    change(dialog);
+    await dialog.type(text);
+    return { dialog, calls, texts: calls.find.map(([t]) => t) };
+  }
+
+  test('is the sentence as typed, and the field stays as it was', async () => {
+    const { dialog, calls, texts } = await found(TYPED);
+    assert.deepEqual(texts, [TYPED]);
+    assert.equal(dialog.SearchHandler.searchValue, CLEANED.replace(' and ', ' '));
+    assert.equal(dialog.field.value, TYPED);
+    assert.deepEqual(dialog.field.caret, [0, 0]);
+    assert.deepEqual(dialog.ends.filter((end) => end === 'focus'), []);
+    assert.deepEqual(calls.errors, []);
+  });
+
+  for (const [locator, rest] of [
+    [' chapter 5', ''], [' chapter 5.', '.'], [' p. 5', ''], [' p. 5, 7', ''], [': 10-15', ''], [' (chapter 5)', ' ()'],
+  ]) {
+    test(`is without the locator in "...${locator}"`, async () => {
+      const { texts, calls } = await found('Trust, reliance and use must be measured' + locator);
+      assert.deepEqual(texts, ['Trust, reliance and use must be measured' + rest]);
+      assert.deepEqual(calls.errors, []);
+    });
+  }
+
+  test('is what Zotero searches for when the words of the locator are earlier on too', async () => {
+    const { texts } = await found('As chapter 5 says, trust and reliance differ, chapter 5');
+    // Zotero takes out the first, so what is left is not what it searches for
+    assert.deepEqual(texts, ['As  says trust reliance differ chapter 5']);
+  });
+
+  test('is what Zotero searches for when the locator cannot be found in what was typed', async () => {
+    const { texts } = await found('Trust, reliance and use must be measured, p. 5.');
+    assert.deepEqual(texts.map((t) => t.trim()), ['Trust reliance use must be measured']);
+  });
+
+  const without: Record<string, (dialog: Dialog) => void> = {
+    'there is no field': (d) => { d.field.remove(); },
+    'the field has another text': (d) => {
+      const { search } = d.listLayout;
+      d.listLayout.search = function (...args) { d.field.value = OTHER; return search.apply(this, args); };
+    },
+    'reading the field fails': (d) => {
+      Object.defineProperty(d.field, 'value', { get() { throw new Error('gone'); }, set() {} });
+    },
+  };
+  for (const [name, change] of Object.entries(without)) {
+    test(`is what Zotero searches for when ${name}`, async () => {
+      const { texts, calls } = await found(TYPED, change);
+      assert.deepEqual(texts, [CLEANED]);
+      assert.deepEqual([...new Set(calls.errors)], name === 'reading the field fails' ? ['gone'] : []);
+    });
+  }
+
+  test('is what Zotero searches for in a version that cleans in another way', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog);
+    dialog.SearchHandler.setSearchValue = function (text) { this.searchValue = text; };
+    (dialog.SearchHandler as any).cleanSearchQuery = undefined;
+    dialog.field.value = TYPED;
+    await dialog.listLayout.search(CLEANED);
+    await drain();
+    assert.deepEqual(calls.find, [[CLEANED, null]]);
+  });
+
+  test('is as typed too when Zotero searches again with its own cleaned text', async () => {
+    const dialog = fakeDialog();
+    const text = 'Trust and reliance and use and care and time, all differ.'; // one "and" goes at each cleaning
+    dialog.field.value = text;
+    dialog.SearchHandler.setSearchValue(text);
+    dialog.SearchHandler.setSearchValue(dialog.SearchHandler.searchValue);
+    const { calls } = hook(dialog);
+    await dialog.refocus();
+    assert.deepEqual(calls.find, [[text, null]]);
+  });
+
+  test('does not decide whether there is a statement: what Zotero searches for does', async () => {
+    const { texts } = await found('trust and use models'); // four words as typed, three without the "and"
+    assert.deepEqual(texts, []);
+  });
+
+  test('a comma more starts no second search, also when Zotero searches again', async () => {
+    const { dialog, calls } = await found(TYPED);
+    await dialog.type(TYPED.replace('essential', 'essential,'));
+    await dialog.refocus();
+    assert.equal(calls.find.length, 1);
+  });
+
+  test('is read without emptying the field while the retraction warning is open', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: hits(1) });
+    await dialog.type(SENTENCE);
+    let during = '';
+    dialog.retractionWarning = () => {
+      dialog.field.value = TYPED;
+      void dialog.listLayout.search(CLEANED, { skipDebounce: true });
+      runPromises();
+      during = dialog.field.value;
+      return false;
+    };
+    await new Promise<void>((resolve) => setImmediate(() => {
+      void dialog.IOManager.addItemsToCitation([item(1)]);
+      resolve();
+    }));
+    await drain();
+    assert.equal(during, TYPED);
+    assert.deepEqual(calls.find.at(-1), [TYPED, null]);
   });
 });
 
@@ -670,7 +806,7 @@ describe('what the list shows', () => {
     const dialog = fakeDialog();
     const { calls } = hook(dialog, { [SENTENCE]: hits(1) });
     // Zotero takes the locator out and leaves the space; the next search passes its cleaned text
-    await dialog.type(`${SENTENCE} `);
+    await dialog.type(`${SENTENCE} chapter 5`);
     const secondRedraw = deferred();
     dialog.hold(null, secondRedraw.promise);
     const refocus = dialog.refocus();
@@ -679,7 +815,7 @@ describe('what the list shows', () => {
     secondRedraw.resolve();
     await refocus;
     assert.deepEqual(dialog.ours(), [1]);
-    assert.deepEqual(calls.find, [[`${SENTENCE} `, null]]);
+    assert.deepEqual(calls.find, [[SENTENCE, null]]);
   });
 
   test('the same text again while we search does not start a second search', async () => {

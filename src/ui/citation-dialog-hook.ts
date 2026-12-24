@@ -116,6 +116,7 @@ function override(object: any, name: string, make: (original: any) => any): () =
 export function hookDialog(win: any, deps: HookDeps): () => void {
   const { listLayout, SearchHandler, Helpers, IOManager, DIALOG_STATE } = win;
   const zoteroRefresh = listLayout.refreshItemsList;
+  const zoteroInput = win.document.getElementById('bubble-input').getCurrentInput;
   // Zotero 8 has no animated resize, and its resize leaves the focus alone
   const resizeMovesFocus = typeof Helpers?.smoothResize === 'function';
 
@@ -410,6 +411,45 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     return row;
   }
 
+  /** The text as Zotero compares it. It takes out one "and" each time it cleans. */
+  function cleaned(text: string): string {
+    const next = SearchHandler.cleanSearchQuery(text);
+    return next === text ? text : cleaned(next);
+  }
+
+  /** The typed text without the locator Zotero reads in it, or null. */
+  function withoutLocator(text: string): string | null {
+    const inCleaned = Helpers.extractLocator(SearchHandler.cleanSearchQuery(text));
+    if (!inCleaned) return null;
+    // Cleaning takes the stop out of "p. 5", so it is looked for in both
+    for (const locator of [inCleaned, Helpers.extractLocator(text)]) {
+      const at = locator ? text.lastIndexOf(locator.fullLocatorString) : -1;
+      if (at >= 0) return text.slice(0, at).trimEnd() + text.slice(at + locator.fullLocatorString.length);
+    }
+    return null;
+  }
+
+  /**
+   * The sentence behind what Zotero searches for, which has lost its punctuation
+   * and an "and". The model finds the right papers more often with them. It is
+   * that sentence only if cleaning it gives the same; if not, the value will do.
+   */
+  function asTyped(value: string): string {
+    try {
+      // Not the method of the moment, which can be ours that empties the field
+      const input = zoteroInput.call(win.document.getElementById('bubble-input'));
+      const text = input?.value;
+      if (!text) return value;
+      const wanted = cleaned(value);
+      if (cleaned(text) === wanted) return text;
+      const rest = withoutLocator(text);
+      return rest !== null && cleaned(rest) === wanted ? rest : value;
+    } catch (error) {
+      report('asTyped', error);
+      return value;
+    }
+  }
+
   async function run(search: Search, text: string): Promise<void> {
     const timer = win.setTimeout(() => update(search, null), deps.timeoutMs);
     try {
@@ -445,7 +485,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     if (matched || !looksLikeStatement(value)) return;
     const search: Search = { text, pending: true, message: null, rows: [] };
     current = search;
-    void safely('search', () => run(search, value));
+    void safely('search', () => run(search, asTyped(value)));
   }
 
   /** Whether any of these comes from our section as last drawn. */
