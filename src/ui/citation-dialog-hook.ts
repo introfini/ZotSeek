@@ -37,7 +37,10 @@ export interface HookDeps {
   hasPassages(): Promise<boolean>;
   /** Hits in the order to show them; null when there was nothing to search. */
   find(text: string, libraryIDs: number[] | null): Promise<RelatedHit[] | null>;
-  /** Called after every redraw of the list, which has removed what the last call drew. */
+  /**
+   * Shows this line in place of the one before; null for none. Called after every
+   * redraw of the list, and after one that failed, when the line before is still there.
+   */
   decorate(win: any, message: ListMessage): void;
   /** Called once per hit. Each redraw shows a copy, so listeners on the node are lost. */
   passageNode(win: any, hit: RelatedHit): Promise<any>;
@@ -48,6 +51,8 @@ export interface HookDeps {
 interface Row {
   item: any;
   passage: any;
+  /** Zotero could not draw the item, so later redraws leave it out. */
+  failed: boolean;
 }
 
 /** Our search for one text, from its start until Zotero has searched for another. */
@@ -56,6 +61,14 @@ interface Search {
   message: ListMessage;
   rows: Row[];
 }
+
+/** What a redraw has in our section, and for which search. */
+interface Section {
+  search: Search | null;
+  rows: Row[];
+}
+
+const NO_SECTION: Section = { search: null, rows: [] };
 
 const METHODS: Record<string, string[]> = {
   listLayout: ['search', 'refreshItemsList', 'createItemNode', 'resizeWindow'],
@@ -107,9 +120,8 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
   let current: Search | null = null;
   let zoteroSearches = 0;
 
-  // What the redraw that started last shows in our section, and for which search
-  let shown: Row[] = [];
-  let shownFor: Search | null = null;
+  // Our section in the redraw that started last
+  let shown = NO_SECTION;
 
   // Redraws are numbered as they start, to notice one that ends after a newer one
   let lastStarted = 0;
@@ -213,22 +225,62 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     // Zotero measures the list as its redraw ends, before our line is back in
     // it, and that size would win over one measured after. So its resize waits.
     const resizeAfter = !options?.skipWindowResize && (startedByUs || !!visibleSearch()?.message);
+    let section = NO_SECTION;
+    // Redraws overlap, so each knows its own rows. One without any is Zotero's alone.
+    const layout = !visibleSearch()?.rows.length ? listLayout : Object.create(listLayout, {
+      createItemNode: {
+        value: (item: any, ...rest: any[]) => {
+          const row = section.rows.find((r) => r.item === item);
+          return row ? drawRow(row, rest) : listLayout.createItemNode(item, ...rest);
+        },
+      },
+    });
     const zoteros = zoteroRefresh.call(
-      listLayout,
+      layout,
       resizeAfter ? { ...options, skipWindowResize: true } : options
     );
-    const drawnFor = shownFor; // the groups are read before Zotero's first await
-    await zoteros;
-    void safely('redraw', () => afterRedraw(number, options, drawnFor, resizeAfter));
+    section = shown; // the groups are read before Zotero's first await
+    try {
+      await zoteros;
+    } catch (error) {
+      drawLine(); // the list is as it was, with a line that may be out of date
+      throw error;
+    }
+    void safely('redraw', () => afterRedraw(number, options, section, resizeAfter));
   }
 
-  function afterRedraw(number: number, options: any, drawnFor: Search | null, resizeAfter: boolean): void {
+  /** Zotero's node with the passage. Never rejects: that would end Zotero's redraw, and its search. */
+  async function drawRow(row: Row, rest: any[]): Promise<any> {
+    let node: any;
+    try {
+      node = await listLayout.createItemNode(row.item, ...rest);
+    } catch (error) {
+      row.failed = true;
+      report('createItemNode', error);
+      // It takes the listeners Zotero adds to a row, and puts nothing in the list
+      return win.document.createDocumentFragment();
+    }
+    try {
+      if (row.passage) node.append(row.passage.cloneNode(true));
+    } catch (error) {
+      report('passageNode', error);
+    }
+    return node;
+  }
+
+  /** Shows the line there is to be now, or takes the last one away. */
+  function drawLine(): ListMessage {
+    const message = visibleSearch()?.message ?? null;
+    if (!win.closed) void safely('decorate', () => deps.decorate(win, message));
+    return message;
+  }
+
+  function afterRedraw(number: number, options: any, { search, rows }: Section, resizeAfter: boolean): void {
     // The text can have changed, or Zotero found a match, while it was being drawn
-    if (drawnFor && drawnFor !== visibleSearch()) {
+    if (search && (search !== visibleSearch() || rows.every((row) => row.failed))) {
       win.document.getElementById(SECTION_ID)?.remove();
     }
-    const message = visibleSearch()?.message ?? null;
-    if (!unhooked && !win.closed) void safely('decorate', () => deps.decorate(win, message));
+    const message = drawLine();
 
     if (number < lastDrawn) {
       // A newer redraw ended first and this one has just replaced it. Nothing in
@@ -238,6 +290,11 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     }
     lastDrawn = number;
     lastDrawnOptions = options;
+    if (rows.some((row) => row.failed)) {
+      // Again without them, for the count in the header and the results after the 8
+      redraw(options);
+      return;
+    }
     if (resizeAfter || (message && !options?.skipWindowResize)) {
       // Zotero 10 and 11 start a resize 10 ms after measuring, and start none when
       // the window already fits. Right after Zotero's search the window may only
@@ -271,12 +328,13 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
 
   /** The passage is built here and not in createItemNode(), where Zotero would wait for it. */
   async function toRow(hit: RelatedHit): Promise<Row> {
+    const row: Row = { item: hit.item, passage: null, failed: false };
     try {
-      return { item: hit.item, passage: await deps.passageNode(win, hit) };
+      row.passage = await deps.passageNode(win, hit);
     } catch (error) {
       report('passageNode', error);
-      return { item: hit.item, passage: null };
     }
+    return row;
   }
 
   async function run(search: Search, text: string): Promise<void> {
@@ -319,7 +377,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
 
   /** Whether any of these comes from our section as last drawn. */
   function includesOurs(items: any): boolean {
-    return [items].flat().some((item) => item && shown.some((row) => row.item.id === item.id));
+    return [items].flat().some((item) => item && shown.rows.some((row) => row.item.id === item.id));
   }
 
   const restores = [
@@ -337,8 +395,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       citedIDs: Set<any> = new Set()
     ) {
       const groups = original.call(this, citedIDs);
-      shown = [];
-      shownFor = null;
+      shown = NO_SECTION;
       try {
         const search = visibleSearch();
         const rows: Row[] = [];
@@ -346,14 +403,13 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
         const taken = new Set([...citedIDs, ...groups.flatMap((g: any) => g.group.map((i: any) => i.id))]);
         for (const row of search?.rows ?? []) {
           if (rows.length === MAX_SHOWN) break;
-          if (taken.has(row.item.id)) continue;
+          if (row.failed || taken.has(row.item.id)) continue;
           taken.add(row.item.id);
           rows.push(row);
         }
         if (rows.length) {
           groups.push({ key: GROUP_KEY, group: rows.map((row) => row.item) });
-          shown = rows;
-          shownFor = search;
+          shown = { search, rows };
         }
       } catch (error) {
         report('getOrderedSearchResultGroups', error);
@@ -361,22 +417,11 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       return groups;
     }),
 
-    override(listLayout, 'createItemNode', (original) => async function (this: any, item: any, ...rest: any[]) {
-      const row = shown.find((r) => r.item === item);
-      const node = await original.call(this, item, ...rest);
-      try {
-        if (row?.passage) node.append(row.passage.cloneNode(true));
-      } catch (error) {
-        report('createItemNode', error);
-      }
-      return node;
-    }),
-
     // Zotero 8 looks a picked row up in its own results only, and would add null.
     // Later versions fall back to the library.
     override(SearchHandler, 'getItem', (original) => function (this: any, id: any) {
       const found = original.call(this, id);
-      const row = found ? null : shown.find((r) => String(r.item.id) === String(id));
+      const row = found ? null : shown.rows.find((r) => String(r.item.id) === String(id));
       return row ? row.item : found;
     }),
 
@@ -428,7 +473,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     if (unhooked) return;
     unhooked = true;
     current = null;
-    shown = [];
+    shown = NO_SECTION;
     for (const restore of restores) restore();
     redraw();
   };
