@@ -79,7 +79,9 @@ export function missingMembers(win: any): string[] {
   need('currentLayout' in win, 'currentLayout');
   need('accepted' in win, 'accepted');
   const bubbleInput = win.document?.getElementById('bubble-input');
-  need(typeof bubbleInput?.getCurrentInput === 'function', 'bubble-input.getCurrentInput');
+  for (const name of ['getCurrentInput', 'refocusInput']) {
+    need(typeof bubbleInput?.[name] === 'function', `bubble-input.${name}`);
+  }
   return missing;
 }
 
@@ -96,8 +98,10 @@ function override(object: any, name: string, make: (original: any) => any): () =
 
 /** Adds related passages to a loaded dialog. Returns the function that takes them out. */
 export function hookDialog(win: any, deps: HookDeps): () => void {
-  const { listLayout, SearchHandler, IOManager, DIALOG_STATE } = win;
+  const { listLayout, SearchHandler, Helpers, IOManager, DIALOG_STATE } = win;
   const zoteroRefresh = listLayout.refreshItemsList;
+  // Zotero 8 has no animated resize, and its resize leaves the focus alone
+  const resizeMovesFocus = typeof Helpers?.smoothResize === 'function';
 
   let unhooked = false;
   let current: Search | null = null;
@@ -111,6 +115,9 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
   let lastStarted = 0;
   let lastDrawn = 0;
   let lastDrawnOptions: any;
+
+  // Our resizes that have not ended, each as the layout it was asked of
+  const ourResizes = new Set<any>();
 
   function report(where: string, error: unknown): void {
     try {
@@ -142,6 +149,61 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     } catch (error) {
       report('visibleSearch', error);
       return null;
+    }
+  }
+
+  /**
+   * Fits the window to the list, without the end of Zotero's resize: from Zotero 9
+   * on that puts the caret at the end of the text field, and ours can come
+   * seconds after the person has gone back in the text or on to something else.
+   */
+  async function resizeWindow(): Promise<void> {
+    if (!resizeMovesFocus) {
+      await listLayout.resizeWindow();
+      return;
+    }
+    // On Zotero 9 the promise is resolved before the resize has begun. What every
+    // version does as a resize ends is read the type of the layout it is for.
+    const layout: any = Object.create(listLayout, {
+      type: {
+        get() {
+          ourResizes.delete(layout);
+          return listLayout.type;
+        },
+      },
+    });
+    ourResizes.add(layout);
+    try {
+      await layout.resizeWindow();
+    } catch (error) {
+      ourResizes.delete(layout);
+      throw error;
+    }
+  }
+
+  /**
+   * Runs what Zotero does as a resize ends. It asks for the focus first and only
+   * then shows whose resize it was, so the asking is held until it has returned.
+   */
+  function endResize(onComplete: () => void): void {
+    const { document } = win;
+    const bubbleInput = document.getElementById('bubble-input');
+    const running = ourResizes.size;
+    const asked: any[][] = [];
+    const restore = override(bubbleInput, 'refocusInput', () => (...args: any[]) => {
+      asked.push(args);
+      return bubbleInput.getCurrentInput();
+    });
+    try {
+      onComplete();
+    } finally {
+      restore();
+      const wasOurs = ourResizes.size < running;
+      const focused = document.activeElement;
+      const inUse = focused && focused !== document.body;
+      if (!(wasOurs && inUse)) {
+        for (const args of asked) bubbleInput.refocusInput(...args);
+      }
     }
   }
 
@@ -180,8 +242,9 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       // Zotero 10 and 11 start a resize 10 ms after measuring, and start none when
       // the window already fits. Right after Zotero's search the window may only
       // fit until its own resize starts, and our line would be cut off.
+      // Once unhooked ours would move the focus, so the next is left to Zotero.
       win.setTimeout(() => {
-        if (listIsOpen()) void safely('resizeWindow', () => listLayout.resizeWindow());
+        if (!unhooked && listIsOpen()) void safely('resizeWindow', resizeWindow);
       }, RESIZE_DELAY_MS);
     }
   }
@@ -345,6 +408,21 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
       }
     }),
   ];
+
+  if (resizeMovesFocus) {
+    restores.push(override(Helpers, 'smoothResize', (original) => function (
+      this: any,
+      width: number,
+      height: number,
+      { onComplete, ...rest }: any = {}
+    ) {
+      return original.call(this, width, height, {
+        ...rest,
+        // With none of ours running, Zotero's is not touched
+        onComplete: onComplete && (() => (ourResizes.size ? endResize(onComplete) : onComplete())),
+      });
+    }));
+  }
 
   return () => {
     if (unhooked) return;
