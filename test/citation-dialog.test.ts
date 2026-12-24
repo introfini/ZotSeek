@@ -112,7 +112,7 @@ test('a paper whose attachments cannot be read shows without a page', async () =
  * A citation dialog opening under the watcher, as far as attaching goes. The
  * texts of the two lines arrive when `texts` settles.
  */
-function openDialog(texts: Promise<string[]>) {
+function openDialog(texts: Promise<string[]>, loaded = true) {
   const zotero = installZoteroStub();
   let observer: any;
   (globalThis as any).Services = {
@@ -125,7 +125,9 @@ function openDialog(texts: Promise<string[]>) {
   let link: object | null = null;
   const search = () => {};
   const method = () => {};
+  const timers: Array<{ run: () => void; ms: number }> = [];
   const win: any = {
+    setTimeout: (run: () => void, ms: number) => { timers.push({ run, ms }); },
     closed: false,
     accepted: false,
     currentLayout: null,
@@ -138,7 +140,7 @@ function openDialog(texts: Promise<string[]>) {
       searchValue: '',
     },
     IOManager: { addItemsToCitation: method },
-    DIALOG_STATE: { loaded: true, isCitingItems: () => true },
+    DIALOG_STATE: { loaded, isCitingItems: () => true },
     MozXULElement: {
       insertFTLIfNeeded: () => { link = { remove: () => { link = null; } }; },
     },
@@ -157,6 +159,17 @@ function openDialog(texts: Promise<string[]>) {
 
   return {
     zotero,
+    win,
+    /** Runs the dialog's timers until `ms` have passed or none is left; returns the time waited. */
+    wait: (ms = Infinity) => {
+      let waited = 0;
+      while (timers.length && waited < ms) {
+        const timer = timers.shift()!;
+        waited += timer.ms;
+        timer.run();
+      }
+      return waited;
+    },
     linked: () => link !== null,
     hooked: () => win.listLayout.search !== search,
   };
@@ -189,6 +202,39 @@ test('texts that cannot be read leave the dialog as it was', async () => {
   assert.deepEqual([dialog.hooked(), dialog.linked()], [false, false]);
   assert.ok(dialog.zotero.debugLog.some((line) => line.includes('no strings')));
   stopCitationDialog();
+});
+
+test('a dialog that takes most of a minute to load is still hooked', async () => {
+  const dialog = openDialog(Promise.resolve(['Searching', 'Nothing']), false);
+  dialog.wait(59_000);
+  dialog.win.DIALOG_STATE.loaded = true;
+  dialog.wait();
+  await settled();
+  assert.equal(dialog.hooked(), true);
+  stopCitationDialog();
+});
+
+test('a dialog that has not loaded after a minute is left alone', () => {
+  const dialog = openDialog(Promise.resolve([]), false);
+  assert.equal(dialog.wait(), 60_000);
+  assert.deepEqual([dialog.hooked(), dialog.linked()], [false, false]);
+  stopCitationDialog();
+});
+
+test('closing a dialog that is still loading ends the wait', () => {
+  const dialog = openDialog(Promise.resolve([]), false);
+  dialog.wait(1000);
+  dialog.win.closed = true;
+  assert.ok(dialog.wait() < 100);
+  stopCitationDialog();
+});
+
+test('stopping the plugin ends the wait for a dialog', () => {
+  const dialog = openDialog(Promise.resolve([]), false);
+  dialog.wait(1000);
+  stopCitationDialog();
+  assert.ok(dialog.wait() < 100);
+  assert.equal(dialog.linked(), false);
 });
 
 /** As much of the DOM as the line and the icon use. */

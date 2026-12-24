@@ -20,7 +20,8 @@ const FTL = 'zotseek-menu.ftl';
 const TIMEOUT_MS = 15000;
 const TOOLTIP_LENGTH = 1500;
 const LOAD_POLL_MS = 25;
-const LOAD_POLLS = 400;
+/** Zotero is slow to fill the dialog on a large library or a busy machine. */
+const LOAD_POLLS = 60000 / LOAD_POLL_MS;
 
 const logger = new Logger('CitationDialog');
 

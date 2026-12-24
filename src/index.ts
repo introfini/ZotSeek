@@ -1333,6 +1333,8 @@ class ZotSeekPlugin {
    * Register a Notifier observer that cleans up embeddings when items are deleted or trashed.
    * This runs unconditionally (independent of the autoIndex preference) because
    * orphaned embeddings cause ghost search results — a data integrity concern.
+   * Leaving a group notifies only the group, no items: the index keeps its
+   * passages for a rejoin, and the cache drops the local ids it holds for them.
    */
   private registerCleanupObserver(): void {
     const Z = getZotero();
@@ -1342,10 +1344,14 @@ class ZotSeekPlugin {
       {
         notify: async (
           event: string,
-          _type: string,
+          type: string,
           ids: Array<string | number>,
           _extraData: any
         ) => {
+          if (type === 'group') {
+            if (event === 'delete') (this.vectorStore as any)?.invalidateCache();
+            return;
+          }
           if (event !== 'delete' && event !== 'trash') return;
 
           try {
@@ -1389,7 +1395,7 @@ class ZotSeekPlugin {
           }
         }
       },
-      ['item'],
+      ['item', 'group'],
       'zotseek-cleanup'
     );
 
