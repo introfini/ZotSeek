@@ -23,7 +23,7 @@ import {
   bulkResolve,
   libraryKeyFromLocalID,
 } from './identity-resolver';
-import { EmbeddingCache, CachedEmbedding } from './embedding-cache';
+import { EmbeddingCache, CachedEmbedding, IndexGeneration } from './embedding-cache';
 import { escapeLikePattern } from './keyword-backfill';
 import type { StoredItemProfile } from './index-integrity';
 
@@ -167,6 +167,15 @@ function toCachedEmbedding(e: PaperEmbedding): CachedEmbedding {
 }
 
 /**
+ * One write count for every bundle (see embedding-cache.ts), kept on `Zotero`
+ * itself, which all windows share. Not on `Zotero.ZotSeek`: a plugin reload
+ * replaces that, and a count restarting at 0 could match an old copy.
+ */
+function indexGeneration(): IndexGeneration {
+  return (Zotero.zotseekIndexGeneration ??= { value: 0 });
+}
+
+/**
  * SQLite-based Vector Store
  *
  * Uses a separate database file attached to Zotero's connection.
@@ -190,6 +199,7 @@ export class VectorStoreSQLite {
       const ids = bulkResolve(rows);
       for (const row of rows) row.itemId = ids.get(`${row.libraryKey}|${row.itemKey}`) ?? -1;
     },
+    indexGeneration(),
   );
 
   constructor() {
@@ -2085,6 +2095,18 @@ export class VectorStoreSQLite {
   }
 
   /**
+   * Zotero's queryAsync does not wait for an open transaction, so a load can read
+   * deletions before they commit. Invalidate even on rollback, or it is kept.
+   */
+  private async invalidatingTransaction(body: () => Promise<void>): Promise<void> {
+    try {
+      await Zotero.DB.executeTransaction(body);
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
+  /**
    * Delete all chunks AND the item row for a given stable identity.
    * No-op if the item is not indexed.
    *
@@ -2104,7 +2126,7 @@ export class VectorStoreSQLite {
       return;
     }
 
-    await Zotero.DB.executeTransaction(async () => {
+    await this.invalidatingTransaction(async () => {
       await Zotero.DB.queryAsync(
         `DELETE FROM ${DB_NAME}.chunks WHERE item_pk = ?`,
         [Number(pk)]
@@ -2124,7 +2146,6 @@ export class VectorStoreSQLite {
     });
 
     this.logger.debug(`Deleted item (${libraryKey}, ${itemKey})`);
-    this.invalidateCache();
   }
 
   /**
@@ -2140,7 +2161,7 @@ export class VectorStoreSQLite {
       [libraryKey, itemKey]
     );
     if (!pk || Number(pk) <= 0) return;
-    await Zotero.DB.executeTransaction(async () => {
+    await this.invalidatingTransaction(async () => {
       if (modelId) {
         await Zotero.DB.queryAsync(
           `DELETE FROM ${DB_NAME}.chunks WHERE item_pk = ? AND model_id = ?`, [Number(pk), modelId]);
@@ -2159,7 +2180,6 @@ export class VectorStoreSQLite {
         );
       }
     });
-    this.invalidateCache();
   }
 
   /** @deprecated Use deleteItem(libraryKey, itemKey). Resolves identity via the resolver. */
@@ -3135,7 +3155,7 @@ export class VectorStoreSQLite {
   async clear(): Promise<void> {
     await this.ensureInit();
 
-    await Zotero.DB.executeTransaction(async () => {
+    await this.invalidatingTransaction(async () => {
       await Zotero.DB.queryAsync(`DELETE FROM ${DB_NAME}.chunks`);
       await Zotero.DB.queryAsync(`DELETE FROM ${DB_NAME}.item_models`);
       await Zotero.DB.queryAsync(`DELETE FROM ${DB_NAME}.items`);
@@ -3151,7 +3171,6 @@ export class VectorStoreSQLite {
         this.logger.warn(`clear(): could not reset sqlite_sequence: ${e}`);
       }
     });
-    this.invalidateCache();
     this.logger.info('Cleared all embeddings (v9 schema)');
   }
 
@@ -3235,13 +3254,12 @@ export class VectorStoreSQLite {
   async deleteModelEmbeddings(modelId: string): Promise<number> {
     await this.ensureInit();
     let deleted = 0;
-    await Zotero.DB.executeTransaction(async () => {
+    await this.invalidatingTransaction(async () => {
       deleted = Number(await Zotero.DB.valueQueryAsync(
         `SELECT COUNT(*) FROM ${DB_NAME}.chunks WHERE model_id = ?`, [modelId]));
       await Zotero.DB.queryAsync(`DELETE FROM ${DB_NAME}.chunks WHERE model_id = ?`, [modelId]);
       await Zotero.DB.queryAsync(`DELETE FROM ${DB_NAME}.item_models WHERE model_id = ?`, [modelId]);
     });
-    this.invalidateCache();
     return deleted;
   }
 

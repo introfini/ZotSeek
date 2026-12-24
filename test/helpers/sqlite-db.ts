@@ -73,12 +73,15 @@ function makeDB(db: DatabaseSync) {
 }
 
 /**
+ * `secondStore()` is another store on the same database and `Zotero`, as a
+ * dialog window has: each bundle builds its own.
+ *
  * `zotero.itemIds` is what the library holds: `${libraryID}/${itemKey}` to local
  * item ID. A paper absent from it has no local item.
  */
 export async function openTestStore(
   prefs: Record<string, unknown> = {},
-): Promise<{ store: VectorStoreSQLite; db: DatabaseSync; zotero: ZoteroStub }> {
+): Promise<{ store: VectorStoreSQLite; secondStore: () => VectorStoreSQLite; db: DatabaseSync; zotero: ZoteroStub }> {
   const db = new sqlite.DatabaseSync(':memory:');
   db.exec(`ATTACH ':memory:' AS zotseek`);
 
@@ -89,9 +92,13 @@ export async function openTestStore(
   zotero.Items.getIDFromLibraryAndKey = (libraryID: number, key: string) =>
     zotero.itemIds.get(`${libraryID}/${key}`) ?? false;
 
-  const store = new VectorStoreSQLite();
-  (store as any).ensureInit = async () => {};
+  const secondStore = () => {
+    const other = new VectorStoreSQLite();
+    (other as any).ensureInit = async () => {};
+    return other;
+  };
+  const store = secondStore();
   await (store as any).createTables();
 
-  return { store, db, zotero };
+  return { store, secondStore, db, zotero };
 }

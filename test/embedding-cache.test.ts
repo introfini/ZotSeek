@@ -78,3 +78,33 @@ test('only papers without a local id are looked up again', async () => {
   assert.equal((await cache.get())[1].itemId, 22);
   assert.deepEqual(asked, [[2], [2]]);
 });
+
+test('a write seen by one cache makes another on the same holder load again', async () => {
+  const generation = { value: 0 };
+  let loads = 0;
+  const load = async () => { loads++; return [row(loads)]; };
+  const writer = new EmbeddingCache(load, () => {}, generation);
+  const reader = new EmbeddingCache(load, () => {}, generation);
+  await reader.get();
+  writer.invalidate();
+  assert.equal((await reader.get())[0].itemPk, 2);
+  await reader.get();
+  assert.equal(loads, 2);
+});
+
+test('a load is overtaken by a write through another cache on the same holder', async () => {
+  const generation = { value: 0 };
+  const ds = [deferred<CachedEmbedding[]>(), deferred<CachedEmbedding[]>()];
+  let loads = 0;
+  const writer = new EmbeddingCache(async () => [], () => {}, generation);
+  const reader = new EmbeddingCache(() => ds[loads++].promise, () => {}, generation);
+  const early = reader.get();
+  writer.invalidate();
+  const late = reader.get();
+  ds[0].resolve([row(1)]);
+  ds[1].resolve([row(1), row(2)]);
+  assert.equal((await early).length, 1);
+  assert.equal((await late).length, 2);
+  assert.equal((await reader.get()).length, 2);
+  assert.equal(loads, 2);
+});

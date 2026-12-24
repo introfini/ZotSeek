@@ -69,6 +69,52 @@ for (const [name, write] of Object.entries(writes)) {
   });
 }
 
+// The dialogs are separate bundles: what they read is written by the plugin's own store.
+const elsewhereWrites: Record<string, (store: VectorStoreSQLite) => Promise<unknown>> = {
+  'a delete': (s) => s.deleteItem('user', 'AAAA1111'),
+  'an add': (s) => s.put(paper('BBBB2222')),
+  // clear() restarts item_pk, so a stale row would point at another paper's passage.
+  'a clear and rebuild': async (s) => { await s.clear(); await s.putBatch([paper('DDDD4444')]); },
+};
+
+for (const [name, write] of Object.entries(elsewhereWrites)) {
+  test(`${name} through one store is seen by another`, async () => {
+    const { store, secondStore, db } = await filledStore();
+    const reader = secondStore();
+    const identities = async () => (await reader.getAllCached()).map((r) => `${r.itemKey}/${r.chunkIndex}/${r.modelId}`).sort();
+    const before = await identities();
+
+    await write(store);
+
+    assert.notDeepEqual(await identities(), before);
+    assert.deepEqual(byIdentity(await reader.getAllCached()), stored(db));
+  });
+}
+
+// Zotero's queryAsync does not wait for an open transaction, so a load can read
+// deletions that are then rolled back.
+for (const name of ['deleteItem', 'deleteChunksForItem', 'clear', 'deleteModelEmbeddings']) {
+  test(`a load that overlaps a ${name} which rolls back is not kept`, async () => {
+    const { store, db, zotero } = await filledStore();
+    const before = stored(db);
+    const query = zotero.DB.queryAsync;
+    let during: string[] = [];
+    zotero.DB.queryAsync = async (sql: string, ...rest: any[]) => {
+      if (/DELETE FROM zotseek\.item_models/.test(sql)) {
+        during = byIdentity(await store.getAllCached());
+        throw new Error('locked');
+      }
+      return query(sql, ...rest);
+    };
+    await assert.rejects(writes[name](store), /locked/);
+    zotero.DB.queryAsync = query;
+
+    assert.notDeepEqual(during, before);
+    assert.deepEqual(stored(db), before);
+    assert.deepEqual(byIdentity(await store.getAllCached()), before);
+  });
+}
+
 test('put invalidates even when the chunk insert fails', async () => {
   const { store, zotero } = await filledStore();
   await store.getAllCached();
@@ -144,7 +190,7 @@ test('every method that writes chunks or items invalidates the cache', () => {
     'migrateToV8',       // runs in init(), before the first load
   ]);
   const silent = writers
-    .filter((m) => !allowed.has(m.name) && !m.body.includes('invalidateCache('))
+    .filter((m) => !allowed.has(m.name) && !/\b(invalidateCache|invalidatingTransaction)\(/.test(m.body))
     .map((m) => m.name);
   assert.deepEqual(silent, [], 'these write to the index and leave the cache stale');
 
