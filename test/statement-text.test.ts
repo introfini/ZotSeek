@@ -32,6 +32,14 @@ test('a sentence is never cut at an abbreviation', () => {
     ['The method of J. R. Firth was applied to the corpus.', 'It worked well, e.g. on short texts.']);
 });
 
+test('a word ending in an accented letter and a letter is not an initial', () => {
+  for (const end of ['não.', 'informação.']) {
+    const first = `Esta abordagem melhora a ${end}`;
+    const second = 'A segunda frase vem logo a seguir.';
+    assert.deepEqual(displaySentences(`${first} ${second}`), [first, second], end);
+  }
+});
+
 test('numbers alone do not make a statement', () => assert.equal(looksLikeStatement('10 20 30 40 50'), false));
 
 test('an empty passage gives an empty sentence', () => assert.equal(bestSentence('', 'any words at all here'), ''));

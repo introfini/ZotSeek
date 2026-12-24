@@ -16,9 +16,11 @@ const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hang
 
 /**
  * A period that does not end a sentence: common academic abbreviations and
- * single letters (initials, and the halves of "e.g." and "i.e.").
+ * single letters (initials, and the halves of "e.g." and "i.e."). The start is
+ * spelled out because `\b` only knows ASCII letters, which made the "o" of
+ * "não." an initial.
  */
-const ABBREVIATION_END = /(?:\bet al|\bcf|\bvs|\bFigs?|\bEqs?|\bNos?|\bpp?|\bSect?|\bDr|\bMr|\bMs|\betc|\be\.g|\bi\.e|\b[a-zA-Z])\.$/;
+const ABBREVIATION_END = /(?:^|[^\p{L}\p{M}\p{N}])(?:et al|cf|vs|Figs?|Eqs?|Nos?|pp?|Sect?|Dr|Mr|Ms|etc|e\.g|i\.e|[a-zA-Z])\.$/u;
 
 /** Lowercased words that carry meaning, punctuation removed. */
 export function contentWords(text: string): string[] {
