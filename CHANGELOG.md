@@ -2,6 +2,16 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- New icon: a Z whose diagonal is the handle of a magnifier, with a dot in the lens. The old one was drawn for large sizes and blurred into a smudge in the toolbar. The toolbar, PDF reader and Tools menu version now takes its line colour from Zotero's theme, so it stays readable in dark mode.
+
+### Technical
+- `icon-toolbar.svg` uses `context-fill`, which only resolves for SVGs loaded as images; `inlineThemeColor()` swaps it for `currentColor` in the copy inlined in the reader. The library button sets its own `fill`, because Zotero's rule for it sits on the id of the button ours is cloned from. The PNGs are rendered from `docs/images/icon.svg`.
+
+---
+
 ## [1.23.1] - 2026-12-24
 
 ### Fixed
