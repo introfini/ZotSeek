@@ -1,0 +1,103 @@
+/**
+ * Text helpers for showing passages related to a sentence being written: is
+ * the typed text a statement, and which sentence of a passage is worth showing.
+ * Pure functions, no Zotero.
+ */
+
+import { splitIntoSentences } from './chunker';
+
+const STOPWORDS = new Set((
+  'a an and are as at be been by can for from had has have how in into is it its ' +
+  'may more not of on or our such than that the their them then there these they this ' +
+  'to was we were what when where which while who will with would'
+).split(' '));
+
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
+/**
+ * A period that does not end a sentence: common academic abbreviations and
+ * single letters (initials, and the halves of "e.g." and "i.e.").
+ */
+const ABBREVIATION_END = /(?:\bet al|\bcf|\bvs|\bFigs?|\bEqs?|\bNos?|\bpp?|\bSect?|\bDr|\bMr|\bMs|\betc|\be\.g|\bi\.e|\b[a-zA-Z])\.$/;
+
+/** Lowercased words that carry meaning, punctuation removed. */
+export function contentWords(text: string): string[] {
+  const words = (text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  return words.filter((w) => w.length > 2 && !STOPWORDS.has(w));
+}
+
+function countCjk(text: string): number {
+  return ((text || '').match(CJK) || []).length;
+}
+
+export function hasCjk(text: string): boolean {
+  return countCjk(text) > 0;
+}
+
+/**
+ * Whether the typed text reads as a statement to support rather than as an
+ * author, a year or a title fragment. Those are what Zotero's own search is
+ * for, and running the model on "smith 2020" only adds noise.
+ */
+export function looksLikeStatement(query: string): boolean {
+  const text = (query || '').trim();
+  // Unspaced scripts have no words to count
+  if (countCjk(text) >= 6) return true;
+  const words = contentWords(text).filter((w) => !/^\d+$/.test(w));
+  return words.length >= 3 && text.split(/\s+/).length >= 4;
+}
+
+/** A stored passage as text to show, without the title it is stored behind. */
+export function matchedText(chunkText: string, title: string): string {
+  let text = (chunkText || '').trim();
+  if (title && text.toLowerCase().startsWith(title.toLowerCase())) {
+    text = text.slice(title.length);
+  }
+  return text.replace(/\s+/g, ' ').replace(/^[\s.:]+/, '');
+}
+
+/**
+ * Sentences fit to be shown on their own. Abbreviations are rejoined here and
+ * not in splitIntoSentences(), which also decides the passages that are
+ * embedded. Fragments of 20 characters or fewer are dropped.
+ */
+export function displaySentences(text: string): string[] {
+  const sentences: string[] = [];
+  for (const part of splitIntoSentences(text)) {
+    const last = sentences.length - 1;
+    if (last >= 0 && ABBREVIATION_END.test(sentences[last].trim())) {
+      sentences[last] += part;
+    } else {
+      sentences.push(part);
+    }
+  }
+  return sentences.map((s) => s.trim()).filter((s) => s.length > 20);
+}
+
+/**
+ * The sentence of a passage closest in wording to the query. A passage can run
+ * to 2,000 tokens and there is room for a line or two. When no sentence shares
+ * a word with the query (another language, a paraphrase), the start of the
+ * passage is returned: a true excerpt, only not a targeted one.
+ */
+export function bestSentence(chunkText: string, query: string, title = ''): string {
+  const text = matchedText(chunkText, title);
+  if (!text) return '';
+
+  const terms = new Set(contentWords(query));
+  const sentences = displaySentences(text);
+  let best = '';
+  let bestScore = 0;
+  for (const sentence of sentences) {
+    const words = new Set(contentWords(sentence));
+    let shared = 0;
+    for (const term of terms) if (words.has(term)) shared++;
+    // Among equal matches prefer the tighter sentence
+    const score = shared === 0 ? 0 : shared + 1 / (1 + words.size);
+    if (score > bestScore) {
+      best = sentence;
+      bestScore = score;
+    }
+  }
+  return best || sentences[0] || text;
+}
