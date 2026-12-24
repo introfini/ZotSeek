@@ -2569,7 +2569,9 @@ export class VectorStoreSQLite {
   }
 
   /**
-   * Batch-fetch chunk text for a set of (item_pk, chunk_index) pairs.
+   * Batch-fetch chunk text for a set of (item_pk, chunk_index) pairs, under one
+   * model (the active one by default): each model cuts its passages differently,
+   * so the pair alone does not identify a passage.
    *
    * Returns a map keyed by `${itemPk}:${chunkIndex}` -> chunk_text. Used to
    * enrich the small set of visible search results with a snippet, without
@@ -2577,11 +2579,13 @@ export class VectorStoreSQLite {
    * are simply absent from the returned map.
    */
   async getChunkTexts(
-    pairs: Array<{ itemPk: number; chunkIndex: number }>
+    pairs: Array<{ itemPk: number; chunkIndex: number }>,
+    modelId?: string
   ): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     if (pairs.length === 0) return out;
     await this.ensureInit();
+    const model = modelId || getActiveModelId();
 
     // De-duplicate pairs (same chunk can back several results in some modes).
     const unique = new Map<string, { itemPk: number; chunkIndex: number }>();
@@ -2593,8 +2597,8 @@ export class VectorStoreSQLite {
     const texts = await Promise.all(
       entries.map(p =>
         Zotero.DB.valueQueryAsync(
-          `SELECT chunk_text FROM ${DB_NAME}.chunks WHERE item_pk = ? AND chunk_index = ?`,
-          [p.itemPk, p.chunkIndex]
+          `SELECT chunk_text FROM ${DB_NAME}.chunks WHERE item_pk = ? AND chunk_index = ? AND model_id = ?`,
+          [p.itemPk, p.chunkIndex, model]
         ).catch(() => null)
       )
     );
@@ -2606,6 +2610,21 @@ export class VectorStoreSQLite {
       }
     });
     return out;
+  }
+
+  /**
+   * Whether the model (the active one by default) has any passage of a paper to
+   * search: notes and orphaned items do not count. Asks the database, so it
+   * never waits for the cache to load.
+   */
+  async hasPaperPassages(modelId?: string): Promise<boolean> {
+    await this.ensureInit();
+    const found = await Zotero.DB.valueQueryAsync(
+      `SELECT 1 FROM ${DB_NAME}.chunks c JOIN ${DB_NAME}.items i ON i.item_pk = c.item_pk
+        WHERE c.model_id = ? AND c.text_source != 'note' AND i.library_key != 'orphan' LIMIT 1`,
+      [modelId || getActiveModelId()]
+    );
+    return Boolean(found);
   }
 
   /**

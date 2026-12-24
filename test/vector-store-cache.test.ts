@@ -329,3 +329,42 @@ test('every method that writes chunks or items invalidates the cache', () => {
   }
   assert.deepEqual(elsewhere, [], 'only the vector store may write to the index');
 });
+
+const NOMIC = 'nomic-embed-text-v1.5';
+const BGE = 'bge-m3';
+
+test('passage text comes from the active model, or from the one asked for', async () => {
+  const { store, zotero } = await openTestStore();
+  await store.putBatch([
+    paper('AAAA1111', { modelId: NOMIC, chunkText: 'text A' }),
+    paper('AAAA1111', { modelId: BGE, chunkText: 'text B' }),
+  ]);
+  const [{ itemPk }] = await store.getAllCached();
+  const text = async (modelId?: string) =>
+    (await store.getChunkTexts([{ itemPk, chunkIndex: 0 }], modelId)).get(`${itemPk}:0`);
+
+  for (const [active, expected, other, otherText] of [[NOMIC, 'text A', BGE, 'text B'], [BGE, 'text B', NOMIC, 'text A']]) {
+    zotero.Prefs.set('zotseek.embeddingModel', active);
+    assert.equal(await text(), expected);
+    assert.equal(await text(other), otherText);
+  }
+});
+
+test('there are paper passages only once the model has one that is neither a note nor an orphan', async () => {
+  const { store, zotero } = await openTestStore();
+  zotero.Prefs.set('zotseek.embeddingModel', NOMIC);
+  assert.equal(await store.hasPaperPassages(), false);
+
+  await store.put(paper('NOTES001', { modelId: NOMIC, textSource: 'note', noteKey: 'NOTE0001' }));
+  assert.equal(await store.hasPaperPassages(), false);
+
+  await store.put(paper('ORPHAN01', { modelId: NOMIC, libraryKey: 'orphan', textSource: 'content' }));
+  assert.equal(await store.hasPaperPassages(), false);
+
+  await store.put(paper('AAAA1111', { modelId: NOMIC, textSource: 'content' }));
+  assert.equal(await store.hasPaperPassages(), true);
+  assert.equal(await store.hasPaperPassages(BGE), false);
+  zotero.Prefs.set('zotseek.embeddingModel', BGE);
+  assert.equal(await store.hasPaperPassages(), false);
+  assert.equal(await store.hasPaperPassages(NOMIC), true);
+});
