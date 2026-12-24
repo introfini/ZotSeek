@@ -101,6 +101,18 @@ test('hits keep their scores and are reordered by shared words', async () => {
   ]);
 });
 
+test('the abstract has no page, a passage of the body keeps its own', async () => {
+  // The chunker stores page 1 for every abstract, with or without a PDF
+  const { deps } = fake({
+    hits: [
+      hit(1, 0.9, { textSource: 'summary', pageNumber: 1 }),
+      hit(2, 0.8, { textSource: 'findings', pageNumber: 1 }),
+    ],
+  });
+  const found = await findRelatedPassages('a sentence', null, deps);
+  assert.deepEqual(found!.map((p) => p.page), [undefined, 1]);
+});
+
 test('a hit without a local id is left out', async () => {
   const { deps } = fake({ hits: [hit(1, 0.9, { itemId: undefined }), hit(2, 0.89, { itemId: -1 }), hit(3, 0.8)] });
   const found = await findRelatedPassages('a sentence', null, deps);

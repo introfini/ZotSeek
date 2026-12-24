@@ -35,6 +35,21 @@ function report(where: string, error: any): void {
   if (error?.stack) Zotero.debug(error.stack);
 }
 
+/**
+ * Only a PDF has pages: for a saved web page the chunker estimates them from the
+ * length of the text. The item's data has to be loaded; a PDF in the trash does
+ * not count.
+ */
+async function hasPdf(item: any): Promise<boolean> {
+  try {
+    const attachments: any[] = await Zotero.Items.getAsync(item.getAttachments());
+    return attachments.some((attachment) => attachment.isPDFAttachment());
+  } catch (error) {
+    report('attachments', error);
+    return false;
+  }
+}
+
 /** The passages as rows of the dialog, without the items it cannot list. */
 export async function toHits(passages: RelatedPassage[] | null, query: string): Promise<RelatedHit[] | null> {
   if (!passages) return null;
@@ -44,17 +59,17 @@ export async function toHits(passages: RelatedPassage[] | null, query: string): 
   await Zotero.Items.loadDataTypes(items.filter(Boolean));
 
   const hits: RelatedHit[] = [];
-  passages.forEach(({ text, page }, i) => {
+  for (const [i, { text, page }] of passages.entries()) {
     const item = items[i];
-    if (!item || item.deleted || !item.isRegularItem()) return;
+    if (!item || item.deleted || !item.isRegularItem()) continue;
     const title = itemTitle(item);
     hits.push({
       item,
       passage: bestSentence(text, query, title),
       tooltip: matchedText(text, title).slice(0, TOOLTIP_LENGTH),
-      page,
+      page: page && (await hasPdf(item)) ? page : undefined,
     });
-  });
+  }
   return hits;
 }
 
@@ -67,26 +82,34 @@ async function attach(win: any, startedBy: any): Promise<void> {
   }
 
   win.MozXULElement.insertFTLIfNeeded(FTL);
-  const texts = await readListTexts(win);
-  if (win.closed || observer !== startedBy) return;
+  const unlink = () => win.document.querySelector(`link[href="${FTL}"]`)?.remove();
+  let hooked = false;
+  try {
+    const texts = await readListTexts(win);
+    if (win.closed || observer !== startedBy) return;
 
-  const { decorate, remove } = createDecorator(texts);
-  const unhook = hookDialog(win, {
-    hasPassages: () => vectorStoreSQLite.hasPaperPassages(),
-    find: async (text, libraryIDs) => toHits(await findRelatedPassages(text, libraryIDs), text),
-    decorate,
-    passageNode,
-    timeoutMs: TIMEOUT_MS,
-    onError: report,
-  });
+    const { decorate, remove } = createDecorator(texts);
+    const unhook = hookDialog(win, {
+      hasPassages: () => vectorStoreSQLite.hasPaperPassages(),
+      find: async (text, libraryIDs) => toHits(await findRelatedPassages(text, libraryIDs), text),
+      decorate,
+      passageNode,
+      timeoutMs: TIMEOUT_MS,
+      onError: report,
+    });
 
-  attached.set(win, () => {
-    unhook();
-    // Unhooking redraws only the list on screen, and not at once
-    remove(win);
-    win.document.querySelector(`link[href="${FTL}"]`)?.remove();
-  });
-  win.addEventListener('unload', () => attached.delete(win), { once: true });
+    attached.set(win, () => {
+      unhook();
+      // Unhooking redraws only the list on screen, and not at once
+      remove(win);
+      unlink();
+    });
+    win.addEventListener('unload', () => attached.delete(win), { once: true });
+    hooked = true;
+  } finally {
+    // Stopping the plugin cannot reach a dialog that is not hooked yet
+    if (!hooked && !win.closed) unlink();
+  }
 }
 
 function whenLoaded(win: any, startedBy: any, polls = 0): void {

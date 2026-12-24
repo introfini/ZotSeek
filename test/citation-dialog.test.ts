@@ -7,17 +7,22 @@ import { installZoteroStub } from './helpers/zotero-stub'; // must come first
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDecorator } from '../src/ui/citation-dialog-nodes';
-import { toHits } from '../src/ui/citation-dialog';
+import { startCitationDialog, stopCitationDialog, toHits } from '../src/ui/citation-dialog';
 import type { RelatedPassage } from '../src/core/related-passages';
 
 /** An item that, like Zotero's, throws when read before its data is loaded. */
-function fakeItem(id: number, state: { deleted?: boolean; regular?: boolean } = {}) {
+interface Attachment { id: number; pdf?: boolean; trashed?: boolean }
+
+function fakeItem(id: number, state: { deleted?: boolean; regular?: boolean; attachments?: Attachment[] } = {}) {
   const item: any = {
     id,
     loaded: false,
     get deleted() { return read(!!state.deleted); },
     isRegularItem: () => read(state.regular !== false),
     getDisplayTitle: () => read(`Paper ${id}`),
+    getAttachments: (includeTrashed?: boolean) => read(
+      (state.attachments || []).filter((a) => includeTrashed || !a.trashed).map((a) => a.id)
+    ),
   };
   function read<T>(value: T): T {
     if (!item.loaded) throw new Error(`item ${id} read before its data was loaded`);
@@ -26,10 +31,12 @@ function fakeItem(id: number, state: { deleted?: boolean; regular?: boolean } = 
   return item;
 }
 
-function installItems(items: any[]) {
+function installItems(items: any[], attachments: Attachment[] = []) {
   const zotero = installZoteroStub();
+  const all = [...items, ...attachments.map((a) => ({ id: a.id, isPDFAttachment: () => !!a.pdf }))];
+  const find = (id: number) => all.find((item) => item.id === id) || false;
   zotero.Items = {
-    getAsync: async (id: number) => items.find((item) => item.id === id) || false,
+    getAsync: async (id: number | number[]) => Array.isArray(id) ? id.map(find).filter(Boolean) : find(id),
     loadDataTypes: async (loading: any[]) => { for (const item of loading) item.loaded = true; },
   };
 }
@@ -44,9 +51,11 @@ const passage = (itemId: number, more: Partial<RelatedPassage> = {}): RelatedPas
 });
 
 test('passages become rows in their order, without the items Zotero cannot list', async () => {
+  const pdf = { id: 50, pdf: true };
   installItems([
-    fakeItem(1), fakeItem(2, { deleted: true }), fakeItem(3, { regular: false }), fakeItem(5),
-  ]);
+    fakeItem(1), fakeItem(2, { deleted: true }), fakeItem(3, { regular: false }),
+    fakeItem(5, { attachments: [pdf] }),
+  ], [pdf]);
 
   const hits = await toHits(
     [passage(5, { page: 4 }), passage(2), passage(3), passage(4), passage(1)],
@@ -70,6 +79,116 @@ test('the tooltip holds 1,500 characters of the passage at most', async () => {
   installItems([fakeItem(1)]);
   const hits = await toHits([passage(1, { text: 'a'.repeat(4000) })], 'sleep');
   assert.equal(hits![0].tooltip.length, 1500);
+});
+
+test('only a paper with a PDF has a page', async () => {
+  const pdf = { id: 100, pdf: true };
+  const snapshot = { id: 101 };
+  const trashed = { id: 102, pdf: true, trashed: true };
+  installItems([
+    fakeItem(1, { attachments: [snapshot] }),
+    fakeItem(2, { attachments: [pdf] }),
+    fakeItem(3, { attachments: [snapshot, pdf] }),
+    fakeItem(4, { attachments: [trashed] }),
+    fakeItem(5),
+  ], [pdf, snapshot, trashed]);
+
+  const hits = await toHits([1, 2, 3, 4, 5].map((id) => passage(id, { page: 27 })), 'sleep');
+
+  assert.deepEqual(hits!.map((h) => h.page), [undefined, 27, 27, undefined, undefined]);
+});
+
+test('a paper whose attachments cannot be read shows without a page', async () => {
+  const item = fakeItem(1);
+  item.getAttachments = () => { throw new Error('childItems not loaded'); };
+  installItems([item]);
+
+  const hits = await toHits([passage(1, { page: 3 })], 'sleep');
+
+  assert.deepEqual(hits!.map((h) => [h.item.id, h.page]), [[1, undefined]]);
+});
+
+/**
+ * A citation dialog opening under the watcher, as far as attaching goes. The
+ * texts of the two lines arrive when `texts` settles.
+ */
+function openDialog(texts: Promise<string[]>) {
+  const zotero = installZoteroStub();
+  let observer: any;
+  (globalThis as any).Services = {
+    ww: {
+      registerNotification: (o: any) => { observer = o; },
+      unregisterNotification: () => { observer = null; },
+    },
+  };
+
+  let link: object | null = null;
+  const search = () => {};
+  const method = () => {};
+  const win: any = {
+    closed: false,
+    accepted: false,
+    currentLayout: null,
+    location: { href: 'chrome://zotero/content/integration/citationDialog.xhtml' },
+    listLayout: { search, refreshItemsList: method, createItemNode: method, resizeWindow: method },
+    SearchHandler: {
+      getOrderedSearchResultGroups: method,
+      getItem: method,
+      results: { found: [], open: [], selected: [], cited: [] },
+      searchValue: '',
+    },
+    IOManager: { addItemsToCitation: method },
+    DIALOG_STATE: { loaded: true, isCitingItems: () => true },
+    MozXULElement: {
+      insertFTLIfNeeded: () => { link = { remove: () => { link = null; } }; },
+    },
+    document: {
+      getElementById: (id: string) =>
+        id === 'bubble-input' ? { getCurrentInput: method, refocusInput: method } : null,
+      querySelector: () => link,
+      l10n: { formatValues: () => texts },
+    },
+    addEventListener: (type: string, listener: () => void) => { if (type === 'load') listener(); },
+  };
+
+  startCitationDialog();
+  // The watcher listens for load, which the fake fires at once
+  observer.observe(win, 'domwindowopened');
+
+  return {
+    zotero,
+    linked: () => link !== null,
+    hooked: () => win.listLayout.search !== search,
+  };
+}
+
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+test('a loaded dialog is hooked, with our strings linked', async () => {
+  const dialog = openDialog(Promise.resolve(['Searching', 'Nothing']));
+  await settled();
+  assert.deepEqual([dialog.hooked(), dialog.linked()], [true, true]);
+  stopCitationDialog();
+});
+
+test('a plugin stopped while the texts are read leaves the dialog as it was', async () => {
+  let read!: (texts: string[]) => void;
+  const dialog = openDialog(new Promise((resolve) => { read = resolve; }));
+  assert.equal(dialog.linked(), true);
+
+  stopCitationDialog();
+  read(['Searching', 'Nothing']);
+  await settled();
+
+  assert.deepEqual([dialog.hooked(), dialog.linked()], [false, false]);
+});
+
+test('texts that cannot be read leave the dialog as it was', async () => {
+  const dialog = openDialog(Promise.reject(new Error('no strings')));
+  await settled();
+  assert.deepEqual([dialog.hooked(), dialog.linked()], [false, false]);
+  assert.ok(dialog.zotero.debugLog.some((line) => line.includes('no strings')));
+  stopCitationDialog();
 });
 
 /** As much of the DOM as the line and the icon use. */

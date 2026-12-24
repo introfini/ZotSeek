@@ -131,7 +131,8 @@ export async function findRelatedPassages(
       title: r.title,
       text: r.chunkText ?? '',
       score: r.similarity,
-      page: r.pageNumber,
+      // An abstract is not on a page: the chunker stores 1 for it
+      page: r.textSource === 'summary' ? undefined : r.pageNumber,
     });
   }
 
