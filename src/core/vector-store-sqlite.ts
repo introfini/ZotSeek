@@ -23,6 +23,7 @@ import {
   bulkResolve,
   libraryKeyFromLocalID,
 } from './identity-resolver';
+import { EmbeddingCache, CachedEmbedding } from './embedding-cache';
 import { escapeLikePattern } from './keyword-backfill';
 import type { StoredItemProfile } from './index-integrity';
 
@@ -134,6 +135,37 @@ const LEGACY_TABLE_PREFIX = 'zs_';
  */
 const MAX_TERM_MATCH_CHUNKS = 600;
 
+/** The shape search reads: unit vectors, so similarity is a dot product. */
+function toCachedEmbedding(e: PaperEmbedding): CachedEmbedding {
+  const embedding = new Float32Array(e.embedding);
+
+  let norm = 0;
+  for (let i = 0; i < embedding.length; i++) {
+    norm += embedding[i] * embedding[i];
+  }
+  norm = Math.sqrt(norm);
+  if (norm > 0) {
+    for (let i = 0; i < embedding.length; i++) {
+      embedding[i] /= norm;
+    }
+  }
+
+  return {
+    itemPk: e.itemPk!,
+    libraryKey: e.libraryKey,
+    itemKey: e.itemKey,
+    itemId: e.itemId ?? -1,
+    chunkIndex: e.chunkIndex,
+    title: e.title,
+    textSource: e.textSource,
+    modelId: e.modelId,
+    embedding,
+    pageNumber: e.pageNumber,
+    paragraphIndex: e.paragraphIndex,
+    noteKey: e.noteKey,
+  };
+}
+
 /**
  * SQLite-based Vector Store
  *
@@ -147,23 +179,18 @@ export class VectorStoreSQLite {
   private initPromise: Promise<void> | null = null;
   private attached = false;
   private onConnectRegistered = false;
-  private cache: {
-    data: Array<{
-      itemPk: number;
-      libraryKey: string;
-      itemKey: string;
-      itemId?: number;
-      chunkIndex: number;
-      title: string;
-      textSource: TextSourceType;
-      modelId: string;
-      embedding: Float32Array;
-      pageNumber?: number;
-      paragraphIndex?: number;
-      noteKey?: string;
-    }>;
-    validAt: number;  // timestamp
-  } | null = null;
+  private cache = new EmbeddingCache(
+    async () => {
+      this.logger.debug('getAllCached(): Cache miss, fetching from database...');
+      const data = (await this.getAll()).map(toCachedEmbedding);
+      this.logger.debug(`getAllCached(): Cached ${data.length} embeddings`);
+      return data;
+    },
+    (rows) => {
+      const ids = bulkResolve(rows);
+      for (const row of rows) row.itemId = ids.get(`${row.libraryKey}|${row.itemKey}`) ?? -1;
+    },
+  );
 
   constructor() {
     this.logger = new Logger('VectorStoreSQLite');
@@ -1883,47 +1910,51 @@ export class VectorStoreSQLite {
       throw new Error(`put: embedding missing libraryKey/itemKey identity`);
     }
 
-    const itemPk = await this.getOrCreateItemPk({
-      libraryKey: embedding.libraryKey,
-      itemKey: embedding.itemKey,
-      title: embedding.title,
-      abstract: embedding.abstract,
-      modelId: embedding.modelId,
-      indexedAt: embedding.indexedAt,
-      contentHash: embedding.contentHash,
-      wasTruncated: embedding.wasTruncated,
-      pagesIndexed: embedding.pagesIndexed,
-      pagesTotal: embedding.pagesTotal,
-    });
+    // Separate statements, no transaction: a failure part-way has still written.
+    try {
+      const itemPk = await this.getOrCreateItemPk({
+        libraryKey: embedding.libraryKey,
+        itemKey: embedding.itemKey,
+        title: embedding.title,
+        abstract: embedding.abstract,
+        modelId: embedding.modelId,
+        indexedAt: embedding.indexedAt,
+        contentHash: embedding.contentHash,
+        wasTruncated: embedding.wasTruncated,
+        pagesIndexed: embedding.pagesIndexed,
+        pagesTotal: embedding.pagesTotal,
+      });
 
-    const embeddingStr = this.embeddingToBase64(embedding.embedding);
-    const chunkIndex = embedding.chunkIndex ?? 0;
+      const embeddingStr = this.embeddingToBase64(embedding.embedding);
+      const chunkIndex = embedding.chunkIndex ?? 0;
 
-    await this.upsertItemModel(itemPk, {
-      modelId: embedding.modelId, indexedAt: embedding.indexedAt, contentHash: embedding.contentHash,
-      wasTruncated: embedding.wasTruncated, pagesIndexed: embedding.pagesIndexed, pagesTotal: embedding.pagesTotal,
-    });
+      await this.upsertItemModel(itemPk, {
+        modelId: embedding.modelId, indexedAt: embedding.indexedAt, contentHash: embedding.contentHash,
+        wasTruncated: embedding.wasTruncated, pagesIndexed: embedding.pagesIndexed, pagesTotal: embedding.pagesTotal,
+      });
 
-    await Zotero.DB.queryAsync(`
-      INSERT OR REPLACE INTO ${DB_NAME}.chunks
-      (item_pk, chunk_index, model_id, chunk_text, text_source, embedding,
-       page_number, paragraph_index, start_char, end_char, bbox, note_key)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [
-      itemPk, chunkIndex, embedding.modelId,
-      embedding.chunkText || null,
-      embedding.textSource,
-      embeddingStr,
-      embedding.pageNumber ?? null,
-      embedding.paragraphIndex ?? null,
-      embedding.startChar ?? null,
-      embedding.endChar ?? null,
-      embedding.bbox ?? null,
-      embedding.noteKey ?? null,
-    ]);
+      await Zotero.DB.queryAsync(`
+        INSERT OR REPLACE INTO ${DB_NAME}.chunks
+        (item_pk, chunk_index, model_id, chunk_text, text_source, embedding,
+         page_number, paragraph_index, start_char, end_char, bbox, note_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        itemPk, chunkIndex, embedding.modelId,
+        embedding.chunkText || null,
+        embedding.textSource,
+        embeddingStr,
+        embedding.pageNumber ?? null,
+        embedding.paragraphIndex ?? null,
+        embedding.startChar ?? null,
+        embedding.endChar ?? null,
+        embedding.bbox ?? null,
+        embedding.noteKey ?? null,
+      ]);
 
-    this.logger.debug(`Stored chunk for (${embedding.libraryKey}, ${embedding.itemKey}) idx=${chunkIndex}`);
-    this.invalidateCache();
+      this.logger.debug(`Stored chunk for (${embedding.libraryKey}, ${embedding.itemKey}) idx=${chunkIndex}`);
+    } finally {
+      this.invalidateCache();
+    }
   }
 
   /**
@@ -1960,94 +1991,97 @@ export class VectorStoreSQLite {
       this.logger.info(`${withLocation}/${embeddings.length} chunks have location data`);
     }
 
-    await Zotero.DB.executeTransaction(async () => {
-      // Resolve all unique items to item_pks (insert-or-update)
-      const pkByIdent = new Map<string, number>();
-      const seen = new Set<string>();
-      for (const e of embeddings) {
-        if (!e.libraryKey || !e.itemKey) {
-          throw new Error('putBatch: embedding missing libraryKey/itemKey');
-        }
-        const key = `${e.libraryKey}|${e.itemKey}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const pk = await this.getOrCreateItemPk({
-          libraryKey: e.libraryKey,
-          itemKey: e.itemKey,
-          title: e.title,
-          abstract: e.abstract,
-          modelId: e.modelId,
-          indexedAt: e.indexedAt,
-          contentHash: e.contentHash,
-          wasTruncated: e.wasTruncated,
-          pagesIndexed: e.pagesIndexed,
-          pagesTotal: e.pagesTotal,
-        });
-        // #53: an item with a failed chunk gets its good chunks but no
-        // item_models row, so it still counts as not indexed and is retried.
-        if (!options?.skipItemModelsFor?.has(key)) {
-          await this.upsertItemModel(pk, {
-            modelId: e.modelId, indexedAt: e.indexedAt, contentHash: e.contentHash,
-            wasTruncated: e.wasTruncated, pagesIndexed: e.pagesIndexed, pagesTotal: e.pagesTotal,
-          });
-        }
-        pkByIdent.set(key, pk);
-      }
-
-      // Re-index: drop the old chunks for every (item, model) pair in the
-      // batch before any new chunk row is written, so the replace is atomic.
-      // Once per unique pair, not once per chunk.
-      if (options?.replaceItems) {
-        const replaced = new Set<string>();
+    try {
+      await Zotero.DB.executeTransaction(async () => {
+        // Resolve all unique items to item_pks (insert-or-update)
+        const pkByIdent = new Map<string, number>();
+        const seen = new Set<string>();
         for (const e of embeddings) {
-          const pk = pkByIdent.get(`${e.libraryKey}|${e.itemKey}`);
-          if (!pk) continue;
-          const replaceKey = `${pk}|${e.modelId}`;
-          if (replaced.has(replaceKey)) continue;
-          replaced.add(replaceKey);
-          await Zotero.DB.queryAsync(
-            `DELETE FROM ${DB_NAME}.chunks WHERE item_pk = ? AND model_id = ?`,
-            [pk, e.modelId]
-          );
+          if (!e.libraryKey || !e.itemKey) {
+            throw new Error('putBatch: embedding missing libraryKey/itemKey');
+          }
+          const key = `${e.libraryKey}|${e.itemKey}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const pk = await this.getOrCreateItemPk({
+            libraryKey: e.libraryKey,
+            itemKey: e.itemKey,
+            title: e.title,
+            abstract: e.abstract,
+            modelId: e.modelId,
+            indexedAt: e.indexedAt,
+            contentHash: e.contentHash,
+            wasTruncated: e.wasTruncated,
+            pagesIndexed: e.pagesIndexed,
+            pagesTotal: e.pagesTotal,
+          });
+          // #53: an item with a failed chunk gets its good chunks but no
+          // item_models row, so it still counts as not indexed and is retried.
+          if (!options?.skipItemModelsFor?.has(key)) {
+            await this.upsertItemModel(pk, {
+              modelId: e.modelId, indexedAt: e.indexedAt, contentHash: e.contentHash,
+              wasTruncated: e.wasTruncated, pagesIndexed: e.pagesIndexed, pagesTotal: e.pagesTotal,
+            });
+          }
+          pkByIdent.set(key, pk);
         }
-      }
 
-      // Write chunks
-      for (const embedding of embeddings) {
-        const key = `${embedding.libraryKey}|${embedding.itemKey}`;
-        const itemPk = pkByIdent.get(key);
-        if (!itemPk) throw new Error(`putBatch: lost pk for ${key}`); // defensive
-        const embeddingStr = this.embeddingToBase64(embedding.embedding);
-        const chunkIndex = embedding.chunkIndex ?? 0;
+        // Re-index: drop the old chunks for every (item, model) pair in the
+        // batch before any new chunk row is written, so the replace is atomic.
+        // Once per unique pair, not once per chunk.
+        if (options?.replaceItems) {
+          const replaced = new Set<string>();
+          for (const e of embeddings) {
+            const pk = pkByIdent.get(`${e.libraryKey}|${e.itemKey}`);
+            if (!pk) continue;
+            const replaceKey = `${pk}|${e.modelId}`;
+            if (replaced.has(replaceKey)) continue;
+            replaced.add(replaceKey);
+            await Zotero.DB.queryAsync(
+              `DELETE FROM ${DB_NAME}.chunks WHERE item_pk = ? AND model_id = ?`,
+              [pk, e.modelId]
+            );
+          }
+        }
 
-        await Zotero.DB.queryAsync(`
-          INSERT OR REPLACE INTO ${DB_NAME}.chunks
-          (item_pk, chunk_index, model_id, chunk_text, text_source, embedding,
-           page_number, paragraph_index, start_char, end_char, bbox, note_key)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          itemPk, chunkIndex, embedding.modelId,
-          embedding.chunkText || null,
-          embedding.textSource,
-          embeddingStr,
-          embedding.pageNumber ?? null,
-          embedding.paragraphIndex ?? null,
-          embedding.startChar ?? null,
-          embedding.endChar ?? null,
-          embedding.bbox ?? null,
-          embedding.noteKey ?? null,
-        ]);
-      }
-    });
+        // Write chunks
+        for (const embedding of embeddings) {
+          const key = `${embedding.libraryKey}|${embedding.itemKey}`;
+          const itemPk = pkByIdent.get(key);
+          if (!itemPk) throw new Error(`putBatch: lost pk for ${key}`); // defensive
+          const embeddingStr = this.embeddingToBase64(embedding.embedding);
+          const chunkIndex = embedding.chunkIndex ?? 0;
 
-    this.logger.info(`Stored ${embeddings.length} embeddings`);
+          await Zotero.DB.queryAsync(`
+            INSERT OR REPLACE INTO ${DB_NAME}.chunks
+            (item_pk, chunk_index, model_id, chunk_text, text_source, embedding,
+             page_number, paragraph_index, start_char, end_char, bbox, note_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `, [
+            itemPk, chunkIndex, embedding.modelId,
+            embedding.chunkText || null,
+            embedding.textSource,
+            embeddingStr,
+            embedding.pageNumber ?? null,
+            embedding.paragraphIndex ?? null,
+            embedding.startChar ?? null,
+            embedding.endChar ?? null,
+            embedding.bbox ?? null,
+            embedding.noteKey ?? null,
+          ]);
+        }
+      });
 
-    // Verification log only — not a correctness check
-    const verifyRows = await Zotero.DB.queryAsync(
-      `SELECT COUNT(*) as count FROM ${DB_NAME}.chunks`
-    );
-    this.logger.info(`Table now has ${verifyRows?.[0]?.count || 0} total embedding chunks`);
-    this.invalidateCache();
+      this.logger.info(`Stored ${embeddings.length} embeddings`);
+
+      // Verification log only — not a correctness check
+      const verifyRows = await Zotero.DB.queryAsync(
+        `SELECT COUNT(*) as count FROM ${DB_NAME}.chunks`
+      );
+      this.logger.info(`Table now has ${verifyRows?.[0]?.count || 0} total embedding chunks`);
+    } finally {
+      this.invalidateCache();
+    }
   }
 
   /**
@@ -2579,89 +2613,21 @@ export class VectorStoreSQLite {
   }
 
   /**
-   * Get all embeddings with in-memory caching
-   * Returns cached data if available, otherwise fetches from DB and caches
+   * Get all embeddings from memory, reading them from the database when the
+   * index has changed since they were last read.
    */
-  async getAllCached(): Promise<Array<{
-    itemPk: number;
-    libraryKey: string;
-    itemKey: string;
-    /** @deprecated Compatibility field: current local Zotero ID, or -1 for orphans. */
-    itemId?: number;
-    chunkIndex: number;
-    title: string;
-    textSource: TextSourceType;
-    modelId: string;
-    embedding: Float32Array;
-    pageNumber?: number;
-    paragraphIndex?: number;
-    noteKey?: string;
-  }>> {
+  async getAllCached(): Promise<CachedEmbedding[]> {
     await this.ensureInit();
-
-    // Check if cache is valid (less than 5 minutes old)
-    const now = Date.now();
-    if (this.cache && (now - this.cache.validAt) < 5 * 60 * 1000) {
-      this.logger.debug(`getAllCached(): Cache hit! Returning ${this.cache.data.length} cached embeddings`);
-      return this.cache.data;
-    }
-
-    this.logger.debug('getAllCached(): Cache miss, fetching from database...');
-
-    // Fetch all embeddings using the reliable getAll method
-    const embeddings = await this.getAll();
-
-    // Convert to cached format with Float32Array and pre-normalized vectors
-    const cachedData = embeddings.map(e => {
-      // Convert to Float32Array
-      const float32Embedding = new Float32Array(e.embedding);
-
-      // Normalize the vector for faster similarity computation
-      let norm = 0;
-      for (let i = 0; i < float32Embedding.length; i++) {
-        norm += float32Embedding[i] * float32Embedding[i];
-      }
-      norm = Math.sqrt(norm);
-      if (norm > 0) {
-        for (let i = 0; i < float32Embedding.length; i++) {
-          float32Embedding[i] /= norm;
-        }
-      }
-
-      return {
-        itemPk: e.itemPk!,
-        libraryKey: e.libraryKey,
-        itemKey: e.itemKey,
-        itemId: e.itemId ?? -1,
-        chunkIndex: e.chunkIndex,
-        title: e.title,
-        textSource: e.textSource,
-        modelId: e.modelId,
-        embedding: float32Embedding,
-        pageNumber: e.pageNumber,
-        paragraphIndex: e.paragraphIndex,
-        noteKey: e.noteKey,
-      };
-    });
-
-    // Cache the data
-    this.cache = {
-      data: cachedData,
-      validAt: now,
-    };
-
-    this.logger.debug(`getAllCached(): Cached ${cachedData.length} embeddings`);
-    return cachedData;
+    return this.cache.get();
   }
 
   /**
    * Invalidate the in-memory cache
    */
   invalidateCache(): void {
-    if (this.cache) {
-      this.logger.debug('invalidateCache(): Cache invalidated');
-      this.cache = null;
-    }
+    // Also when nothing is loaded yet: a load may be under way, and it must not be kept.
+    this.cache.invalidate();
+    this.logger.debug('invalidateCache(): Cache invalidated');
   }
 
   /**
@@ -3514,6 +3480,7 @@ export class VectorStoreSQLite {
    * Should be called after detaching the database
    */
   async deleteDatabase(): Promise<void> {
+    this.invalidateCache();
     const dbPath = this.getDbPath();
     this.logger.info(`Deleting database file: ${dbPath}`);
 
