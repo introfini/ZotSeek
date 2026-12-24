@@ -25,7 +25,7 @@ Find similar papers by **meaning**, not just keywords. 100% local, no data leave
 - 📝 **Your Notes, Searched Too** - Optionally index the text of notes attached to an item, so what you wrote is findable alongside the paper itself; off by default, and existing items are back-filled on demand
 - 🕘 **Recent Searches** - The search window remembers your last 10 queries, so you can go back to a phrasing that worked; clear the list from the dropdown at any time
 - 🔗 **Hybrid Search** - Combines AI and keyword search, with the keyword half reading PDF text and note content, not just titles and tags
-- ⚡ **Lightning Fast** - Searches complete in <100ms
+- ⚡ **Fast Once Loaded** - The index stays in memory, so only the first search after starting Zotero has to read it ([measured figures](#performance))
 - 📑 **Section-Aware** - See where each match came from (Abstract, Methods, Results, or one of your notes)
 - 📄 **Matched-Passage Preview** - Hover a result to read the exact passage that matched, with query terms highlighted
 - 📍 **Passage-Level Location** - Jump to exact page & paragraph in Full Document mode
@@ -156,7 +156,7 @@ When you right-click → "Find Similar Documents":
   4. Show top results
 ```
 
-**Time:** ~70ms (with cache)
+**Time:** depends on the size of the index; see [Performance](#performance).
 
 ---
 
@@ -739,7 +739,7 @@ A paper that is close in meaning does not necessarily support your sentence: it 
 
 - **When it appears:** Zotero's search always runs first, and when it matches something (by title, or by author and year) the dialog behaves as it does without ZotSeek. The text has to read as a statement: at least four words, three of them carrying meaning, or six Chinese, Japanese or Korean characters. It does not appear in Library mode or when adding notes or annotations.
 - **What it searches:** papers indexed with the active embedding model, so index your library first. When nothing is close enough, the dialog says so. Your notes are never searched or shown here.
-- **Page and locator:** "PDF p. 4" is the page of the PDF, which may differ from the printed page. For a paper picked from this section, a locator in your sentence ("chapter 5") is not put in the citation.
+- **Page and locator:** "PDF p. 4" is the page of the PDF, which may differ from the printed page. For a paper whose PDF could not be read page by page when it was indexed, the number is an estimate. For a paper picked from this section, a locator in your sentence ("chapter 5") is not put in the citation.
 - **Speed:** on a Mac with Apple Silicon and a library of 2,601 papers, the first sentence after starting Zotero took 1.9 s (4.2 s the one time ZotSeek measures what counts as close for a model) and later ones 0.55 to 0.7 s.
 - **Turning it off:** **Settings → ZotSeek → Search Settings → "Show related passages when adding a citation"**. The change applies to the next dialog you open.
 
@@ -868,18 +868,22 @@ You can also access preferences via `about:config` (Help → Debug Output Loggin
 
 ## Performance
 
-Tested on MacBook Pro M3:
+Model loading and indexing, tested on a MacBook Pro M3:
 
 | Operation | Time |
 |-----------|------|
 | Model loading | ~1.5 seconds (bundled, 131MB) |
 | Index 1 chunk | ~3 seconds (optimized from ~45s) |
 | Index 10 papers (40 chunks) | ~2 minutes |
-| **First search** | ~130ms (loads cache) |
-| **Subsequent searches** | **~70ms** (uses cache) |
-| **Hybrid search** | ~70ms (with cache) |
-| Storage size | ~130 KB per 10 papers (full mode) |
-| Memory usage (cached) | +75MB for 1,000 papers |
+
+Searching, measured on an Apple Silicon Mac with a library of 2,601 papers (about 150,000 passages):
+
+| Operation | Time or memory |
+|-----------|----------------|
+| Loading the index | 1.0 s |
+| **First search after starting Zotero** | 1.5 s |
+| **Later searches** | 0.13 to 0.14 s |
+| Peak memory above rest during the first search | 1.6 GB, including the model |
 
 ### Performance Optimizations
 
@@ -930,7 +934,6 @@ Note: If WebGPU is unavailable or fails, the plugin automatically falls back to 
 | **Privacy** | 100% local | Data sent to OpenAI |
 | **Offline** | Yes (after model loads) | No |
 | **Quality** | Excellent (outperforms text-embedding-3-small) | Good |
-| **Speed** | ~70-130ms | ~100ms |
 | **Context** | 8192 tokens | 8191 tokens |
 
 ---

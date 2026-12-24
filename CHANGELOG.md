@@ -14,6 +14,7 @@ All notable changes to ZotSeek - Semantic Search for Zotero will be documented i
 
 ### Fixed
 - With a library indexed under more than one embedding model, the passage shown for a result could come from another model's index. Passages now come from the active model everywhere: the search dialog, Find Similar, the MCP server and the REST API.
+- Leaving a group no longer leaves the search dialog holding that group's local item ids. The group's passages stay in the index and are found again after rejoining.
 
 ### Technical
 - Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). For Word, the request was sent to Zotero the way Word's plugin sends it.
