@@ -1,0 +1,1045 @@
+/**
+ * Related passages in one citation dialog: when our search runs, what the list
+ * shows while it runs and after, and what is left of Zotero's own behaviour.
+ *
+ * The fake follows Zotero 11's citationDialog.js where the hook depends on it:
+ * search() redraws once with nothing found and again when it is done, a redraw
+ * reads the groups when it starts and replaces the list when it ends, and
+ * nothing stops two redraws from overlapping.
+ */
+
+import './helpers/zotero-stub'; // must come first
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { GROUP_KEY, hookDialog, missingMembers } from '../src/ui/citation-dialog-hook';
+import type { HookDeps, ListMessage, RelatedHit } from '../src/ui/citation-dialog-hook';
+
+const SENTENCE = 'retrieval reduces hallucination in language models';
+const OTHER = 'spaced practice improves retention of new vocabulary';
+
+type Item = { id: number; libraryID: number };
+type Matches = Partial<Record<'found' | 'open' | 'selected' | 'cited', Item[]>>;
+
+const item = (id: number): Item => ({ id, libraryID: 1 });
+const hits = (...ids: number[]): RelatedHit[] =>
+  ids.map((id) => ({ item: item(id), passage: `passage ${id}`, tooltip: '' }));
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+/** Lets everything that does not wait for a timer finish. */
+async function drain(): Promise<void> {
+  for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const limit = Date.now() + 2000;
+  while (!condition()) {
+    assert.ok(Date.now() < limit, `never happened: ${condition}`);
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
+
+function fakeDialog(options: { filterLibraryIDs?: number[]; zotero8?: boolean } = {}) {
+  const spinner: string[] = [];
+  const redraws: any[] = [];
+  const added: Array<{ ids: any[]; typed: string }> = [];
+  const holds: Array<Promise<void> | null> = [];
+  const matches: Record<string, Matches> = {};
+  const inCitation: number[] = [];
+  const heights: number[] = [];
+  let resizing = 0;
+  const lists: Record<string, { sections: any[]; line: ListMessage; selected: number | null }> = {
+    list: { sections: [], line: null, selected: null },
+    library: { sections: [], line: null, selected: null },
+  };
+
+  const field = { value: '', attached: true, remove() { this.attached = false; } };
+  class BubbleInput {
+    contains(node: any) { return node === field && field.attached; }
+    getCurrentInput() { return field.attached ? field : false; }
+  }
+  const bubbleInput = new BubbleInput();
+
+  class CitationDialogSearchHandler {
+    searchValue = '';
+    searching = false;
+    results: Required<Matches> = { found: [], open: [], selected: [], cited: [] };
+    setSearchValue(text: string) { this.searchValue = text.trim(); }
+    getItem(id: string) {
+      const own = Object.values(this.results).flat().find((i) => i.id === parseInt(id));
+      return own || (options.zotero8 ? null : item(parseInt(id)));
+    }
+    getOrderedSearchResultGroups(citedIDs: Set<number> = new Set()) {
+      const groups: any[] = [];
+      for (const key of ['selected', 'open'] as const) {
+        const group = this.results[key].filter((i) => !citedIDs.has(i.id));
+        if (group.length) groups.push({ key, group });
+      }
+      if (this.results.cited.length) groups.push({ key: 'cited', group: this.results.cited });
+      if (this.results.found.length) groups.push({ key: 1, group: this.results.found, isLibrary: true });
+      return groups;
+    }
+    async refreshSelectedAndOpenItems() {
+      this.results.open = matches[this.searchValue]?.open ?? [];
+      this.results.selected = matches[this.searchValue]?.selected ?? [];
+      this.results.found = [];
+    }
+    async refreshCitedItems() { this.results.cited = matches[this.searchValue]?.cited ?? []; }
+    async refreshLibraryItems() {
+      const found = matches[this.searchValue]?.found ?? [];
+      await null;
+      this.results.found = found;
+    }
+  }
+  const SearchHandler = new CitationDialogSearchHandler();
+
+  class Layout {
+    lastSearch: object | null = null;
+    constructor(public type: string) {}
+
+    async refreshItemsList({ retainItemsState }: any = {}) {
+      const hold = holds.shift();
+      const sections: any[] = [];
+      for (const { key, group } of SearchHandler.getOrderedSearchResultGroups(new Set(inCitation))) {
+        await null; // the text of the header
+        const nodes: any[] = [];
+        for (const i of group) nodes.push(await this.createItemNode(i, null));
+        const section = {
+          id: `${this.type}-${key}-items`,
+          key,
+          nodes,
+          remove() { list.sections = list.sections.filter((s) => s !== section); },
+        };
+        sections.push(section);
+      }
+      await hold;
+      const list = lists[this.type];
+      const ids = sections.flatMap((s) => s.nodes.map((n: any) => n.id));
+      list.sections = sections;
+      list.line = null;
+      if (retainItemsState) list.selected = ids.includes(list.selected) ? list.selected : null;
+      // Zotero 8 selects the first row wherever the focus is
+      else if (options.zotero8 || bubbleInput.contains(win.document.activeElement)) list.selected = ids[0] ?? null;
+      else list.selected = null;
+    }
+
+    async createItemNode(i: Item, _index: number | null): Promise<any> {
+      return { id: i.id, children: [] as any[], append(child: any) { this.children.push(child); } };
+    }
+
+    async search(value: string, { skipDebounce = false } = {}) {
+      if (win.accepted) return;
+      spinner.push('show');
+      SearchHandler.searching = true;
+      SearchHandler.setSearchValue(value);
+      await SearchHandler.refreshSelectedAndOpenItems();
+      SearchHandler.refreshCitedItems();
+      await this.refreshItemsList({ skipWindowResize: true });
+      if (!skipDebounce) {
+        const mine = {};
+        this.lastSearch = mine;
+        await (dialog.typingPause ?? new Promise((r) => setTimeout(r, 5)));
+        if (this.lastSearch !== mine) return;
+      }
+      await SearchHandler.refreshLibraryItems();
+      await this.refreshItemsList();
+      SearchHandler.searching = false;
+      spinner.push('hide');
+    }
+
+    resizeWindow(): any {}
+  }
+
+  class ListLayout extends Layout {
+    constructor() { super('list'); }
+
+    async refreshItemsList(opts: any = {}) {
+      redraws.push(opts);
+      await super.refreshItemsList(opts);
+      if (!opts.skipWindowResize) this.resizeWindow();
+    }
+
+    // Measures at once, resizes later, and does nothing when the window already fits
+    async resizeWindow() {
+      resizing++;
+      await null;
+      const { sections, line } = lists.list;
+      const height = 50 + 40 * sections.flatMap((s) => s.nodes).length + (line ? 25 : 0);
+      if (height !== win.height) {
+        await new Promise((r) => setTimeout(r, 10));
+        win.height = height;
+        heights.push(height);
+      }
+      resizing--;
+    }
+  }
+
+  const IOManager = {
+    async addItemsToCitation(items: any, _options?: any) {
+      if (win.accepted || SearchHandler.searching) return;
+      if (!Array.isArray(items)) items = [items];
+      if (dialog.retractionWarning && !dialog.retractionWarning()) return;
+      const input: any = bubbleInput.getCurrentInput();
+      added.push({ ids: items.map((i: any) => i.id), typed: input?.value || '' });
+      if (dialog.keepsField) return;
+      if (input) input.remove();
+      await null;
+      inCitation.push(...items.map((i: any) => i.id));
+      await win.currentLayout.refreshItemsList();
+    },
+  };
+
+  const listLayout = new ListLayout();
+  const libraryLayout = new Layout('library');
+  const win: any = {
+    closed: false,
+    accepted: undefined,
+    height: 50,
+    currentLayout: listLayout,
+    listLayout,
+    libraryLayout,
+    SearchHandler,
+    IOManager,
+    DIALOG_STATE: { type: 'citation', isCitingItems: () => win.DIALOG_STATE.type === 'citation' },
+    arguments: [{ wrappedJSObject: { filterLibraryIDs: options.filterLibraryIDs } }],
+    setTimeout: (step: () => void, ms: number) => {
+      // A search left without an answer must not keep the test run waiting
+      if (ms >= 5000) return setTimeout(step, ms).unref();
+      resizing++;
+      return setTimeout(() => { resizing--; step(); }, ms);
+    },
+    clearTimeout,
+    document: {
+      activeElement: field as any,
+      getElementById: (id: string) =>
+        id === 'bubble-input' ? bubbleInput : lists.list.sections.find((s) => s.id === id) ?? null,
+    },
+  };
+
+  const dialog = {
+    win, listLayout, libraryLayout, SearchHandler, IOManager, field, bubbleInput, matches, inCitation,
+    spinner, redraws, added, heights,
+    list: lists.list,
+    library: lists.library,
+    /** Shows Zotero's prompt about a retracted paper; false when the person declines. */
+    retractionWarning: null as null | (() => boolean),
+    /** Makes addItemsToCitation read the field and leave it there. */
+    keepsField: false,
+    /** What Zotero waits for before it searches, instead of a few milliseconds. */
+    typingPause: null as null | Promise<void>,
+    /** Every resize asked for has started and ended. */
+    async resized() {
+      await drain();
+      await until(() => resizing === 0);
+    },
+    /** The next redraws to start end only when their hold is released; null lets one through. */
+    hold: (...next: Array<Promise<void> | null>) => { holds.push(...next); },
+    /** What a person does: type, and wait for Zotero's own search. */
+    async type(text: string) {
+      field.value = text;
+      await listLayout.search(text);
+      await drain();
+    },
+    async refocus() {
+      await listLayout.search(SearchHandler.searchValue);
+      await drain();
+    },
+    sections: () => lists.list.sections.map((s) => s.key),
+    ours: (): number[] | null =>
+      lists.list.sections.find((s) => s.key === GROUP_KEY)?.nodes.map((n: any) => n.id) ?? null,
+    nodes: () => lists.list.sections.flatMap((s) => s.nodes),
+  };
+  return dialog;
+}
+
+type Dialog = ReturnType<typeof fakeDialog>;
+type Answer = RelatedHit[] | null | Promise<RelatedHit[] | null>;
+
+function hook(dialog: Dialog, answers: Record<string, Answer> = {}, overrides: Partial<HookDeps> = {}) {
+  const calls = {
+    find: [] as Array<[string, number[] | null]>,
+    messages: [] as ListMessage[],
+    errors: [] as string[],
+  };
+  const deps: HookDeps = {
+    hasPassages: async () => true,
+    find: async (text, libraryIDs) => {
+      calls.find.push([text, libraryIDs]);
+      return answers[text.trim()] ?? null;
+    },
+    decorate: (_win, message) => {
+      // Only the changes, so that a test reads as what a person sees
+      if (!calls.messages.length || calls.messages.at(-1) !== message) calls.messages.push(message);
+      dialog.list.line = message;
+    },
+    passageNode: async (_win, hit) => ({ cloneNode: () => ({ text: hit.passage }) }),
+    timeoutMs: 5000,
+    onError: (_where, error: any) => { calls.errors.push(error?.message ?? String(error)); },
+    ...overrides,
+  };
+  return { calls, unhook: hookDialog(dialog.win, deps) };
+}
+
+describe('when our search runs', () => {
+  test('a statement Zotero does not match gets a last section, without touching Zotero\'s state', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { calls } = hook(dialog, { [SENTENCE]: answer.promise });
+
+    await dialog.type(SENTENCE);
+    assert.deepEqual(calls.messages, [null, 'searching']);
+    assert.equal(dialog.list.line, 'searching');
+    assert.equal(dialog.SearchHandler.searching, false);
+
+    answer.resolve(hits(7, 3));
+    await drain();
+    assert.deepEqual(calls.messages, [null, 'searching', null]);
+    assert.deepEqual(dialog.ours(), [7, 3]);
+    assert.deepEqual(dialog.nodes().map((n) => n.children), [[{ text: 'passage 7' }], [{ text: 'passage 3' }]]);
+    assert.deepEqual(dialog.spinner, ['show', 'hide']);
+    assert.deepEqual(calls.errors, []);
+  });
+
+  test('our section is last, after the placeholder of cited items still loading', async () => {
+    const dialog = fakeDialog();
+    const groups = dialog.SearchHandler.getOrderedSearchResultGroups;
+    dialog.SearchHandler.getOrderedSearchResultGroups = function (cited) {
+      return [{ key: 'cited', group: [] }, ...groups.call(this, cited)];
+    };
+    hook(dialog, { [SENTENCE]: hits(7) });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.sections(), ['cited', GROUP_KEY]);
+  });
+
+  for (const key of ['found', 'open', 'selected', 'cited'] as const) {
+    test(`a match in "${key}" is enough not to search`, async () => {
+      const dialog = fakeDialog();
+      dialog.matches[SENTENCE] = { [key]: [item(1)] };
+      const { calls } = hook(dialog, { [SENTENCE]: hits(7) });
+      await dialog.type(SENTENCE);
+      assert.deepEqual(calls.find, []);
+      assert.deepEqual(calls.messages, [null]);
+      assert.equal(dialog.ours(), null);
+    });
+  }
+
+  test('a match already in the citation, which Zotero does not list, is still a match', async () => {
+    const dialog = fakeDialog();
+    dialog.matches[SENTENCE] = { open: [item(1)] };
+    dialog.inCitation.push(1);
+    const { calls } = hook(dialog, { [SENTENCE]: hits(7) });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(calls.find, []);
+  });
+
+  for (const text of ['smith 2020', '']) {
+    test(`"${text}" is not a statement`, async () => {
+      const dialog = fakeDialog();
+      const { calls } = hook(dialog, { [text]: hits(7) });
+      await dialog.type(text);
+      assert.deepEqual(calls.find, []);
+      assert.deepEqual(calls.messages, [null]);
+    });
+  }
+
+  test('Library mode is left alone', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: hits(7) });
+    dialog.win.currentLayout = dialog.libraryLayout;
+    await dialog.libraryLayout.search(SENTENCE);
+    await dialog.type(SENTENCE);
+    assert.deepEqual(calls.find, []);
+  });
+
+  for (const type of ['add-note', 'annotations']) {
+    test(`the "${type}" dialog is left alone`, async () => {
+      const dialog = fakeDialog();
+      dialog.win.DIALOG_STATE.type = type;
+      const { calls } = hook(dialog, { [SENTENCE]: hits(7) });
+      await dialog.type(SENTENCE);
+      assert.deepEqual(calls.find, []);
+    });
+  }
+
+  test('nothing indexed: no line, no search, no extra redraw', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: hits(7) }, { hasPassages: async () => false });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(calls.find, []);
+    assert.deepEqual(calls.messages, [null]);
+    assert.equal(dialog.redraws.length, 2);
+  });
+
+  test('the libraries the dialog is limited to reach the search', async () => {
+    const limited = fakeDialog({ filterLibraryIDs: [5] });
+    const { calls } = hook(limited);
+    await limited.type(SENTENCE);
+    assert.deepEqual(calls.find, [[SENTENCE, [5]]]);
+
+    const free = fakeDialog();
+    const second = hook(free);
+    await free.type(SENTENCE);
+    assert.deepEqual(second.calls.find, [[SENTENCE, null]]);
+  });
+});
+
+describe('what the list shows', () => {
+  test('nothing close says so, nothing searched says nothing', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: [], [OTHER]: null });
+    await dialog.type(SENTENCE);
+    assert.equal(dialog.list.line, 'empty');
+    assert.equal(dialog.ours(), null);
+
+    await dialog.type(OTHER);
+    assert.equal(calls.find.length, 2);
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('of two texts typed in a row only the second is answered', async () => {
+    const dialog = fakeDialog();
+    const first = deferred<RelatedHit[]>();
+    hook(dialog, { [SENTENCE]: first.promise, [OTHER]: hits(2) });
+    await dialog.type(SENTENCE);
+    await dialog.type(OTHER);
+    assert.deepEqual(dialog.ours(), [2]);
+    first.resolve(hits(1));
+    await drain();
+    assert.deepEqual(dialog.ours(), [2]);
+  });
+
+  test('an answer that comes while the next text waits its turn is not drawn', async () => {
+    const dialog = fakeDialog();
+    const first = deferred<RelatedHit[]>();
+    const second = deferred<RelatedHit[]>();
+    const { calls } = hook(dialog, { [SENTENCE]: first.promise, [OTHER]: second.promise });
+    await dialog.type(SENTENCE);
+    const pause = deferred();
+    dialog.typingPause = pause.promise;
+    const typing = dialog.listLayout.search(OTHER);
+    await drain();
+    const redraws = dialog.redraws.length;
+    first.resolve(hits(1));
+    await drain();
+    assert.equal(dialog.redraws.length, redraws);
+    assert.equal(dialog.ours(), null);
+    assert.equal(dialog.list.line, null);
+    pause.resolve();
+    await typing;
+    await drain();
+    assert.deepEqual(calls.find.map(([text]) => text), [SENTENCE, OTHER]);
+    assert.equal(dialog.list.line, 'searching');
+  });
+
+  test('a search overtaken by the next key starts nothing', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: hits(1), [OTHER]: hits(2) });
+    await Promise.all([dialog.listLayout.search(SENTENCE), dialog.listLayout.search(OTHER)]);
+    await drain();
+    assert.deepEqual(calls.find.map(([text]) => text), [OTHER]);
+    assert.deepEqual(dialog.ours(), [2]);
+  });
+
+  test('clearing the text clears the section and the line', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1), [OTHER]: [] });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.ours(), [1]);
+    await dialog.type('');
+    assert.deepEqual(dialog.sections(), []);
+
+    await dialog.type(OTHER);
+    assert.equal(dialog.list.line, 'empty');
+    await dialog.type('');
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('a search that takes too long gives up, and its answer comes too late', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { calls } = hook(dialog, { [SENTENCE]: answer.promise }, { timeoutMs: 20 });
+    await dialog.type(SENTENCE);
+    await until(() => calls.messages.length === 3);
+    assert.deepEqual(calls.messages, [null, 'searching', null]);
+    answer.resolve(hits(1));
+    await drain();
+    assert.equal(dialog.ours(), null);
+
+    await dialog.refocus();
+    assert.equal(calls.find.length, 2);
+    assert.deepEqual(dialog.ours(), [1]);
+  });
+
+  test('a search given up does not take the next one with it', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: new Promise(() => {}), [OTHER]: hits(2) }, { timeoutMs: 20 });
+    await dialog.type(SENTENCE);
+    await dialog.type(OTHER);
+    await new Promise((r) => setTimeout(r, 30));
+    await dialog.refocus();
+    assert.deepEqual(dialog.ours(), [2]);
+    assert.equal(calls.find.length, 2);
+  });
+
+  test('a text given up before we know that anything is indexed is not searched for', async () => {
+    const dialog = fakeDialog();
+    const indexed = deferred<boolean>();
+    const { calls } = hook(dialog, {}, { hasPassages: () => indexed.promise });
+    await dialog.type(SENTENCE);
+    await dialog.type('');
+    indexed.resolve(true);
+    await drain();
+    assert.deepEqual(calls.find, []);
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('a search that fails is reported once and leaves Zotero\'s list', async () => {
+    const dialog = fakeDialog();
+    const failure = Promise.reject(new Error('server down'));
+    failure.catch(() => {});
+    const { calls } = hook(dialog, { [SENTENCE]: failure });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(calls.errors, ['server down']);
+    assert.deepEqual(dialog.sections(), []);
+    assert.equal(dialog.list.line, null);
+
+    await dialog.refocus();
+    assert.equal(calls.find.length, 2);
+  });
+
+  test('the same text again keeps the section and does not search again', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: hits(1) });
+    // Zotero takes the locator out and leaves the space; the next search passes its cleaned text
+    await dialog.type(`${SENTENCE} `);
+    const secondRedraw = deferred();
+    dialog.hold(null, secondRedraw.promise);
+    const refocus = dialog.refocus();
+    await until(() => dialog.redraws.length === 5);
+    assert.deepEqual(dialog.ours(), [1], 'gone after the first redraw');
+    secondRedraw.resolve();
+    await refocus;
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.deepEqual(calls.find, [[`${SENTENCE} `, null]]);
+  });
+
+  test('the same text again while we search does not start a second search', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { calls } = hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    await dialog.refocus();
+    assert.equal(dialog.list.line, 'searching');
+    answer.resolve(hits(1));
+    await drain();
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.equal(calls.find.length, 1);
+  });
+
+  test('at most 8 are shown, none of them already cited or twice', async () => {
+    const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const dialog = fakeDialog();
+    dialog.inCitation.push(1, 5, 9);
+    hook(dialog, { [SENTENCE]: hits(...ids), [OTHER]: hits(2, ...ids.slice(0, 10)) });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.ours(), [2, 3, 4, 6, 7, 8, 10, 11]);
+    await dialog.type(OTHER);
+    assert.deepEqual(dialog.ours(), [2, 3, 4, 6, 7, 8, 10]);
+  });
+
+  test('papers that are all cited leave no section and no line', async () => {
+    const dialog = fakeDialog();
+    dialog.inCitation.push(1);
+    hook(dialog, { [SENTENCE]: hits(1) });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.sections(), []);
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('a cited item that matches later takes the place of our section', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1, 2) });
+    await dialog.type(SENTENCE);
+    dialog.SearchHandler.results.cited = [item(1)];
+    await dialog.listLayout.refreshItemsList({ retainItemsState: true });
+    assert.deepEqual(dialog.sections(), ['cited']);
+    assert.deepEqual(dialog.nodes()[0].children, [], 'Zotero\'s own row got our passage');
+  });
+
+  test('a cited item that matches during our search ends it', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    dialog.SearchHandler.results.cited = [item(9)];
+    await dialog.listLayout.refreshItemsList({ retainItemsState: true });
+    assert.equal(dialog.list.line, null);
+    answer.resolve([]);
+    await drain();
+    assert.deepEqual(dialog.sections(), ['cited']);
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('the first result is ready for Enter only while the person is in the field', async () => {
+    const inField = fakeDialog();
+    hook(inField, { [SENTENCE]: hits(4, 5) });
+    await inField.type(SENTENCE);
+    assert.equal(inField.list.selected, 4);
+
+    const elsewhere = fakeDialog({ zotero8: true });
+    const answer = deferred<RelatedHit[]>();
+    hook(elsewhere, { [SENTENCE]: answer.promise });
+    await elsewhere.type(SENTENCE);
+    elsewhere.win.document.activeElement = {};
+    answer.resolve(hits(4, 5));
+    await drain();
+    assert.deepEqual(elsewhere.ours(), [4, 5]);
+    assert.equal(elsewhere.list.selected, null);
+  });
+
+  test('the window fits the line, also when the same text is searched again', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: [] });
+    await dialog.type(SENTENCE);
+    await dialog.resized();
+    assert.equal(dialog.win.height, 75);
+    dialog.heights.length = 0;
+    await dialog.refocus();
+    await dialog.resized();
+    assert.equal(dialog.list.line, 'empty');
+    assert.deepEqual(dialog.heights, [], 'shrank without the line and grew back');
+  });
+
+  test('the window fits the line of the next text too', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: [], [OTHER]: new Promise(() => {}) });
+    await dialog.type(SENTENCE);
+    await dialog.resized();
+    // The window is still that tall when our line comes, and Zotero is about to shrink it
+    await dialog.type(OTHER);
+    await dialog.resized();
+    assert.equal(dialog.list.line, 'searching');
+    assert.equal(dialog.win.height, 75);
+  });
+
+  test('the window is not resized for a redraw Zotero asked not to resize for', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: [] });
+    await dialog.type(SENTENCE);
+    await dialog.resized();
+    dialog.win.height = 300;
+    await dialog.listLayout.refreshItemsList({ skipWindowResize: true });
+    await dialog.resized();
+    assert.equal(dialog.list.line, 'empty');
+    assert.equal(dialog.win.height, 300);
+  });
+});
+
+describe('the dialog moves on during our search', () => {
+  const moves: Record<string, (dialog: Dialog) => void> = {
+    'Library mode is chosen': (d) => { d.win.currentLayout = d.libraryLayout; },
+    'the citation is accepted': (d) => { d.win.accepted = true; },
+    'the window is closed': (d) => { d.win.closed = true; },
+  };
+  for (const [name, move] of Object.entries(moves)) {
+    test(`${name}: nothing is drawn`, async () => {
+      const dialog = fakeDialog();
+      const answer = deferred<RelatedHit[]>();
+      const { calls } = hook(dialog, { [SENTENCE]: answer.promise });
+      await dialog.type(SENTENCE);
+      const before = dialog.redraws.length;
+      move(dialog);
+      answer.resolve(hits(1));
+      await drain();
+      assert.equal(dialog.redraws.length, before);
+      assert.equal(dialog.ours(), null);
+      assert.deepEqual(calls.errors, []);
+    });
+  }
+
+  test('back in List mode the answer is there, without another search', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { calls } = hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    dialog.win.currentLayout = dialog.libraryLayout;
+    await dialog.libraryLayout.search(SENTENCE, { skipDebounce: true });
+    answer.resolve(hits(1));
+    await drain();
+    dialog.win.currentLayout = dialog.listLayout;
+    await dialog.refocus();
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.equal(calls.find.length, 1);
+  });
+
+  test('our section is not carried over to Library mode or to the note dialog', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1) });
+    await dialog.type(SENTENCE);
+    dialog.win.currentLayout = dialog.libraryLayout;
+    await dialog.libraryLayout.search(SENTENCE, { skipDebounce: true });
+    assert.deepEqual(dialog.library.sections, []);
+
+    dialog.win.currentLayout = dialog.listLayout;
+    dialog.win.DIALOG_STATE.type = 'add-note';
+    await dialog.refocus();
+    assert.equal(dialog.ours(), null);
+  });
+
+  test('a redraw of ours that ends in Library mode does not resize the window', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    await dialog.resized(); // the one for the searching line
+    const slow = deferred();
+    dialog.hold(slow.promise);
+    answer.resolve(hits(1));
+    await drain();
+    dialog.win.currentLayout = dialog.libraryLayout;
+    dialog.win.height = 600;
+    slow.resolve();
+    await dialog.resized();
+    assert.equal(dialog.win.height, 600);
+    assert.equal(dialog.ours(), null);
+  });
+
+  test('a text typed in Library mode does not bring back the passages of the one before', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1) });
+    await dialog.type(SENTENCE);
+    dialog.win.currentLayout = dialog.libraryLayout;
+    await dialog.libraryLayout.search(OTHER, { skipDebounce: true });
+    dialog.win.currentLayout = dialog.listLayout;
+    // Cited items finishing to load redraw the list before the mode switch searches
+    await dialog.listLayout.refreshItemsList({ retainItemsState: true });
+    assert.equal(dialog.ours(), null);
+  });
+});
+
+describe('overlapping redraws', () => {
+  test('one of Zotero\'s, started before our results and finished after them, does not lose them', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+
+    const slow = deferred();
+    dialog.hold(slow.promise);
+    const zoteros = dialog.listLayout.refreshItemsList({ retainItemsState: true });
+    answer.resolve(hits(1));
+    await drain();
+    assert.deepEqual(dialog.ours(), [1]);
+    slow.resolve();
+    await zoteros;
+    await drain();
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('the line\'s redraw, finished after the one of the results, does not lose them', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const slow = deferred();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    dialog.hold(null, null, slow.promise);
+    await dialog.type(SENTENCE);
+    answer.resolve(hits(1));
+    await drain();
+    slow.resolve();
+    await drain();
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.equal(dialog.list.line, null);
+  });
+
+  test('ours, finished after the redraw for the next text, is taken out at once and made good', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    dialog.matches[OTHER] = { open: [item(9)] };
+    await dialog.type(SENTENCE);
+
+    const ours = deferred();
+    const repair = deferred();
+    const pause = deferred();
+    dialog.hold(ours.promise, null, repair.promise);
+    dialog.typingPause = pause.promise;
+    answer.resolve(hits(1));
+    await drain();
+    const typing = dialog.listLayout.search(OTHER);
+    await drain();
+    assert.deepEqual(dialog.sections(), ['open']);
+
+    ours.resolve();
+    await drain();
+    assert.equal(dialog.ours(), null, 'passages of the text before');
+    repair.resolve();
+    await drain();
+    assert.deepEqual(dialog.sections(), ['open']);
+    pause.resolve();
+    await typing;
+  });
+
+  test('ours, finished between the next text and its first redraw, does not show', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+
+    const ours = deferred();
+    dialog.hold(ours.promise);
+    answer.resolve(hits(1));
+    await drain();
+    const openTabs = deferred();
+    dialog.SearchHandler.refreshSelectedAndOpenItems = () => openTabs.promise;
+    const typing = dialog.listLayout.search(OTHER);
+    ours.resolve();
+    await drain();
+    assert.equal(dialog.ours(), null);
+    openTabs.resolve();
+    await typing;
+  });
+
+  test('a match Zotero finds the second time ends ours for good', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1) });
+    await dialog.type(SENTENCE);
+    dialog.matches[SENTENCE] = { found: [item(9)] };
+    await dialog.refocus();
+    assert.deepEqual(dialog.sections(), [1]);
+
+    // The first redraw of the next search comes before anything is found
+    const secondRedraw = deferred();
+    dialog.hold(null, secondRedraw.promise);
+    const before = dialog.redraws.length;
+    const refocus = dialog.refocus();
+    await until(() => dialog.redraws.length === before + 2);
+    assert.equal(dialog.ours(), null);
+    secondRedraw.resolve();
+    await refocus;
+  });
+});
+
+describe('adding one of our papers', () => {
+  const TYPED = `${SENTENCE} chapter 5`;
+
+  async function withResults(options = {}) {
+    const dialog = fakeDialog(options);
+    const hooked = hook(dialog, { [SENTENCE]: hits(1, 2) });
+    await dialog.type(SENTENCE);
+    dialog.field.value = TYPED;
+    return { dialog, ...hooked };
+  }
+
+  test('takes no locator from the sentence, whether it comes alone or in a list', async () => {
+    for (const picked of [item(1), [item(1), item(2)]]) {
+      const { dialog } = await withResults();
+      await dialog.IOManager.addItemsToCitation(picked);
+      assert.equal(dialog.added.length, 1);
+      assert.equal(dialog.added[0].typed, '');
+      assert.equal(dialog.field.attached, false);
+    }
+  });
+
+  test('takes the paper out of our section', async () => {
+    const { dialog } = await withResults();
+    await dialog.IOManager.addItemsToCitation(item(1));
+    assert.deepEqual(dialog.ours(), [2]);
+  });
+
+  test('a declined retraction warning leaves the text, during the warning too', async () => {
+    const { dialog } = await withResults();
+    let during = '';
+    dialog.retractionWarning = () => { during = dialog.field.value; return false; };
+    await dialog.IOManager.addItemsToCitation([item(1)]);
+    assert.deepEqual(dialog.added, []);
+    assert.equal(during, TYPED);
+    assert.equal(dialog.field.value, TYPED);
+  });
+
+  test('the text is back when Zotero leaves the field there', async () => {
+    const { dialog } = await withResults();
+    dialog.keepsField = true;
+    await dialog.IOManager.addItemsToCitation([item(1)]);
+    assert.equal(dialog.added[0].typed, '');
+    assert.equal(dialog.field.value, TYPED);
+    assert.deepEqual(Object.getOwnPropertyNames(dialog.bubbleInput), []);
+  });
+
+  test('any other item keeps Zotero\'s behaviour', async () => {
+    const { dialog } = await withResults();
+    await dialog.IOManager.addItemsToCitation(item(50));
+    assert.equal(dialog.added[0].typed, TYPED);
+  });
+
+  test('an item of ours that Zotero lists itself keeps Zotero\'s behaviour', async () => {
+    const { dialog } = await withResults();
+    dialog.SearchHandler.results.cited = [item(1)];
+    await dialog.listLayout.refreshItemsList();
+    await dialog.IOManager.addItemsToCitation(item(1));
+    assert.equal(dialog.added[0].typed, TYPED);
+  });
+
+  // Zotero 8 looks a clicked row up in its own results only, and got null for ours
+  test('a row of ours can be looked up by its id on Zotero 8', async () => {
+    const { dialog, unhook } = await withResults({ zotero8: true });
+    assert.equal((dialog.SearchHandler.getItem('2') as any)?.id, 2);
+    assert.equal(dialog.SearchHandler.getItem('50'), null);
+    unhook();
+    assert.equal(dialog.SearchHandler.getItem('2'), null);
+  });
+});
+
+describe('failures', () => {
+  test('a passage that cannot be drawn leaves the row as Zotero made it', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { [SENTENCE]: hits(1) }, {
+      passageNode: () => { throw new Error('no node'); },
+    });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.deepEqual(dialog.nodes()[0].children, []);
+    assert.deepEqual(calls.errors, ['no node']);
+  });
+
+  test('a passage that never comes holds none of Zotero\'s redraws', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1) }, { passageNode: () => new Promise(() => {}), timeoutMs: 20 });
+    await dialog.type(SENTENCE);
+    await dialog.listLayout.refreshItemsList();
+    await until(() => dialog.list.line === null);
+    assert.equal(dialog.SearchHandler.searching, false);
+  });
+
+  test('a line that cannot be drawn stops neither Zotero nor our section, nor does a failing report', async () => {
+    const dialog = fakeDialog();
+    hook(dialog, { [SENTENCE]: hits(1) }, {
+      decorate: () => { throw new Error('no line'); },
+      onError: () => { throw new Error('no log'); },
+    });
+    await dialog.type(SENTENCE);
+    await dialog.resized();
+    assert.deepEqual(dialog.ours(), [1]);
+    assert.equal(dialog.win.height, 90);
+    assert.equal(dialog.SearchHandler.searching, false);
+  });
+
+  test('Zotero\'s own errors pass through and are not reported as ours', async () => {
+    const dialog = fakeDialog();
+    dialog.SearchHandler.refreshLibraryItems = async () => { throw new Error('zotero'); };
+    const { calls } = hook(dialog, { [SENTENCE]: hits(1) });
+    await assert.rejects(dialog.listLayout.search(SENTENCE), /zotero/);
+    await drain();
+    assert.deepEqual(calls.errors, []);
+    assert.deepEqual(calls.find, []);
+  });
+});
+
+describe('attaching and letting go', () => {
+  test('a dialog without one of the members used is recognised', () => {
+    assert.deepEqual(missingMembers(fakeDialog().win), []);
+
+    const { win } = fakeDialog();
+    win.listLayout.resizeWindow = undefined;
+    win.SearchHandler.getOrderedSearchResultGroups = undefined;
+    delete win.SearchHandler.results.open;
+    win.IOManager = undefined;
+    win.document.getElementById = () => ({});
+    assert.deepEqual(missingMembers(win), [
+      'listLayout.resizeWindow',
+      'SearchHandler.getOrderedSearchResultGroups',
+      'IOManager.addItemsToCitation',
+      'SearchHandler.results.open',
+      'bubble-input.getCurrentInput',
+    ]);
+    assert.ok(missingMembers({}).length > 5);
+  });
+
+  const ownMembers = (dialog: Dialog) =>
+    [dialog.listLayout, dialog.SearchHandler, dialog.IOManager].map((o) => Object.getOwnPropertyNames(o).sort());
+
+  test('letting go puts every member back and redraws without our section', async () => {
+    const dialog = fakeDialog();
+    const before = ownMembers(dialog);
+    const add = dialog.IOManager.addItemsToCitation;
+    const { calls, unhook } = hook(dialog, { [SENTENCE]: hits(1) });
+    assert.notDeepEqual(ownMembers(dialog), before);
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.ours(), [1]);
+
+    unhook();
+    await drain();
+    assert.deepEqual(ownMembers(dialog), before);
+    assert.equal(dialog.IOManager.addItemsToCitation, add);
+    assert.deepEqual(dialog.sections(), []);
+
+    await dialog.type(OTHER);
+    assert.equal(calls.find.length, 1);
+  });
+
+  test('letting go during our search takes the line away and draws nothing later', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { unhook } = hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    unhook();
+    await drain();
+    assert.equal(dialog.list.line, null);
+    const redraws = dialog.redraws.length;
+    answer.resolve(hits(1));
+    await drain();
+    assert.equal(dialog.redraws.length, redraws);
+    assert.equal(dialog.ours(), null);
+  });
+
+  test('letting go before our search has begun means it never does', async () => {
+    const duringZoteros = fakeDialog();
+    const first = hook(duringZoteros, { [SENTENCE]: hits(1) });
+    const typing = duringZoteros.type(SENTENCE);
+    first.unhook();
+    await typing;
+    assert.deepEqual(first.calls.find, []);
+
+    const duringTheCheck = fakeDialog();
+    const indexed = deferred<boolean>();
+    const second = hook(duringTheCheck, { [SENTENCE]: hits(1) }, { hasPassages: () => indexed.promise });
+    await duringTheCheck.type(SENTENCE);
+    second.unhook();
+    indexed.resolve(true);
+    await drain();
+    assert.deepEqual(second.calls.find, []);
+  });
+
+  test('letting go during one of our redraws does not leave the section behind', async () => {
+    const dialog = fakeDialog();
+    const answer = deferred<RelatedHit[]>();
+    const { unhook } = hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    const slow = deferred();
+    dialog.hold(slow.promise);
+    answer.resolve(hits(1));
+    await drain();
+    unhook();
+    await drain();
+    slow.resolve();
+    await drain();
+    assert.equal(dialog.ours(), null);
+  });
+
+  test('letting go of a closed window does nothing', async () => {
+    const dialog = fakeDialog();
+    const { calls, unhook } = hook(dialog, { [SENTENCE]: hits(1) });
+    await dialog.type(SENTENCE);
+    const redraws = dialog.redraws.length;
+    dialog.win.closed = true;
+    unhook();
+    await drain();
+    assert.equal(dialog.redraws.length, redraws);
+    assert.deepEqual(calls.errors, []);
+  });
+});
