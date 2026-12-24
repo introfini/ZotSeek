@@ -47,8 +47,9 @@ export class EmbeddingCache {
   ) {}
 
   async get(): Promise<CachedEmbedding[]> {
-    // Written to through another cache: let the old rows go before reading the
-    // new ones, so that both are never in memory together.
+    // Written to through another cache: let go of the old rows before reading
+    // the new ones, rather than hold on to both. A load that was overtaken
+    // while still running stays in memory until it finishes.
     if (this.loadedAt !== this.generation.value) this.drop();
     const rows = this.rows ?? await (this.pending ?? this.startLoad());
     // A paper with no local item when it was read (not synced yet, group not

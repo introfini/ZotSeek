@@ -1,6 +1,7 @@
 /**
  * The index cache never expires, so a write that does not invalidate it would
- * leave searches wrong until Zotero restarts. These pin every write path.
+ * leave searches wrong until Zotero restarts. These pin every write path, and
+ * the paged read that fills the cache.
  */
 
 import { openTestStore, DatabaseSync } from './helpers/sqlite-db';
@@ -9,6 +10,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { PaperEmbedding, VectorStoreSQLite } from '../src/core/vector-store-sqlite';
+import type { CachedEmbedding } from '../src/core/embedding-cache';
 
 function paper(itemKey: string, overrides: Partial<PaperEmbedding> = {}): PaperEmbedding {
   return {
@@ -114,6 +116,126 @@ for (const name of ['deleteItem', 'deleteChunksForItem', 'clear', 'deleteModelEm
     assert.deepEqual(byIdentity(await store.getAllCached()), before);
   });
 }
+
+/** What getAllCached() did to a getAll() row before the load was paged. */
+function normalizedAsBefore(e: PaperEmbedding): CachedEmbedding {
+  const embedding = new Float32Array(e.embedding);
+  let norm = 0;
+  for (let i = 0; i < embedding.length; i++) norm += embedding[i] * embedding[i];
+  norm = Math.sqrt(norm);
+  if (norm > 0) {
+    for (let i = 0; i < embedding.length; i++) embedding[i] /= norm;
+  }
+  return {
+    itemPk: e.itemPk!,
+    libraryKey: e.libraryKey,
+    itemKey: e.itemKey,
+    itemId: e.itemId ?? -1,
+    chunkIndex: e.chunkIndex,
+    title: e.title,
+    textSource: e.textSource,
+    modelId: e.modelId,
+    embedding,
+    pageNumber: e.pageNumber,
+    paragraphIndex: e.paragraphIndex,
+    noteKey: e.noteKey,
+  };
+}
+
+const plain = (row: CachedEmbedding) => Object.fromEntries(
+  Object.entries({ ...row, embedding: Array.from(row.embedding) }).filter(([, v]) => v !== undefined),
+);
+
+// Two models' copies of one passage tie on (item_pk, chunk_index).
+const inOrder = (rows: CachedEmbedding[]) => [...rows].sort((a, b) =>
+  a.itemPk - b.itemPk || a.chunkIndex - b.chunkIndex || a.modelId.localeCompare(b.modelId));
+
+/** Three pages of papers, and one of every kind of row the load has to cope with. */
+async function pagedStore() {
+  const opened = await openTestStore();
+  const { store, db, zotero } = opened;
+  const keys = Array.from({ length: 120 }, (_, n) => `P${String(n).padStart(7, '0')}`);
+  await store.putBatch([
+    ...keys.flatMap((key, n) => [
+      paper(key, { embedding: [n + 1, 2, 3], abstract: 'An abstract', chunkText: 'A passage' }),
+      paper(key, { chunkIndex: 1, embedding: [1, n, 0], textSource: 'methods', pageNumber: 2, paragraphIndex: 0 }),
+    ]),
+    paper(keys[0], { chunkIndex: 2, textSource: 'note', noteKey: 'NOTE0001' }),
+    paper(keys[0], { modelId: 'model-b', embedding: [1, 2, 3, 4] }),
+    paper('LEGACY01'),
+    paper('BROKEN01'),
+    paper('NOLOCAL1'),
+    paper('ORPHAN01', { libraryKey: 'orphan' }),
+  ]);
+  const setEmbedding = (itemKey: string, stored: string) => db.prepare(
+    `UPDATE zotseek.chunks SET embedding = ? WHERE item_pk = (SELECT item_pk FROM zotseek.items WHERE item_key = ?)`,
+  ).all(stored, itemKey);
+  setEmbedding('LEGACY01', '[3,4,0]');
+  setEmbedding('BROKEN01', '%%%');
+  [...keys, 'LEGACY01', 'BROKEN01'].forEach((key, n) => zotero.itemIds.set(`1/${key}`, n + 1));
+  return opened;
+}
+
+/** The SQL of every read made from now on. */
+function recordQueries(zotero: any): string[] {
+  const seen: string[] = [];
+  for (const method of ['queryAsync', 'columnQueryAsync', 'valueQueryAsync']) {
+    const real = zotero.DB[method];
+    zotero.DB[method] = (sql: string, ...rest: any[]) => {
+      seen.push(sql);
+      return real(sql, ...rest);
+    };
+  }
+  return seen;
+}
+
+/** Every read fails until the returned function is called. */
+function failQueries(zotero: any, message: string): () => void {
+  const { queryAsync, columnQueryAsync, valueQueryAsync } = zotero.DB;
+  const fail = async () => { throw new Error(message); };
+  Object.assign(zotero.DB, { queryAsync: fail, columnQueryAsync: fail, valueQueryAsync: fail });
+  return () => Object.assign(zotero.DB, { queryAsync, columnQueryAsync, valueQueryAsync });
+}
+
+test('the paged load gives what the full read gave', async () => {
+  const { store } = await pagedStore();
+  const before = (await store.getAll()).map(normalizedAsBefore);
+  const after = await store.getAllCached();
+  assert.equal(after.length, 245);
+  assert.deepEqual(inOrder(after).map(plain), inOrder(before).map(plain));
+});
+
+test('the cache load reads neither passage text nor abstract', async () => {
+  const { store, zotero } = await pagedStore();
+  const seen = recordQueries(zotero);
+  await store.getAllCached();
+  assert.ok(seen.length > 0);
+  assert.ok(seen.every((sql) => !/chunk_text|abstract/.test(sql)));
+});
+
+test('an index that cannot be read gives nothing now and is read again next time', async () => {
+  const { store, zotero } = await filledStore();
+  const restore = failQueries(zotero, 'no such table: zotseek.items');
+  assert.deepEqual(await store.getAllCached(), []);
+  restore();
+  assert.ok((await store.getAllCached()).length > 0);
+});
+
+// Rows already read stay in memory until the collector runs, several times the size of the cache.
+test('a long load has the garbage collected between pages', async () => {
+  const { store } = await openTestStore();
+  await store.putBatch(Array.from({ length: 801 }, (_, n) => paper(`G${String(n).padStart(7, '0')}`)));
+  let collections = 0;
+  (globalThis as any).Components = {
+    utils: { schedulePreciseGC: (done: () => void) => { collections++; setImmediate(done); } },
+  };
+  try {
+    assert.equal((await store.getAllCached()).length, 801);
+  } finally {
+    delete (globalThis as any).Components;
+  }
+  assert.equal(collections, 2); // 17 pages, one collection every 8
+});
 
 test('put invalidates even when the chunk insert fails', async () => {
   const { store, zotero } = await filledStore();

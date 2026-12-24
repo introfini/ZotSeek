@@ -23,6 +23,7 @@ import {
   bulkResolve,
   libraryKeyFromLocalID,
 } from './identity-resolver';
+import { VectorDecoder } from './vector-decoder';
 import { EmbeddingCache, CachedEmbedding, IndexGeneration } from './embedding-cache';
 import { escapeLikePattern } from './keyword-backfill';
 import type { StoredItemProfile } from './index-integrity';
@@ -135,36 +136,16 @@ const LEGACY_TABLE_PREFIX = 'zs_';
  */
 const MAX_TERM_MATCH_CHUNKS = 600;
 
-/** The shape search reads: unit vectors, so similarity is a dot product. */
-function toCachedEmbedding(e: PaperEmbedding): CachedEmbedding {
-  const embedding = new Float32Array(e.embedding);
+/**
+ * The cache load reads this many papers per query and has the garbage collected
+ * every so many queries. Rows already read pile up until the collector runs:
+ * on 146,793 passages one query for everything peaked 2.1 GB above rest, pages
+ * alone about 1.9 GB, and these two values 0.9 GB.
+ */
+const CACHE_PAGE_PAPERS = 50;
+const CACHE_PAGES_PER_GC = 8;
 
-  let norm = 0;
-  for (let i = 0; i < embedding.length; i++) {
-    norm += embedding[i] * embedding[i];
-  }
-  norm = Math.sqrt(norm);
-  if (norm > 0) {
-    for (let i = 0; i < embedding.length; i++) {
-      embedding[i] /= norm;
-    }
-  }
-
-  return {
-    itemPk: e.itemPk!,
-    libraryKey: e.libraryKey,
-    itemKey: e.itemKey,
-    itemId: e.itemId ?? -1,
-    chunkIndex: e.chunkIndex,
-    title: e.title,
-    textSource: e.textSource,
-    modelId: e.modelId,
-    embedding,
-    pageNumber: e.pageNumber,
-    paragraphIndex: e.paragraphIndex,
-    noteKey: e.noteKey,
-  };
-}
+declare const Components: any;
 
 /**
  * One write count for every bundle (see embedding-cache.ts), kept on `Zotero`
@@ -189,12 +170,7 @@ export class VectorStoreSQLite {
   private attached = false;
   private onConnectRegistered = false;
   private cache = new EmbeddingCache(
-    async () => {
-      this.logger.debug('getAllCached(): Cache miss, fetching from database...');
-      const data = (await this.getAll()).map(toCachedEmbedding);
-      this.logger.debug(`getAllCached(): Cached ${data.length} embeddings`);
-      return data;
-    },
+    () => this.loadForCache(),
     (rows) => {
       const ids = bulkResolve(rows);
       for (const row of rows) row.itemId = ids.get(`${row.libraryKey}|${row.itemKey}`) ?? -1;
@@ -2634,11 +2610,85 @@ export class VectorStoreSQLite {
 
   /**
    * Get all embeddings from memory, reading them from the database when the
-   * index has changed since they were last read.
+   * index has changed since they were last read. An index that cannot be read
+   * gives none, and is read again on the next call.
    */
   async getAllCached(): Promise<CachedEmbedding[]> {
     await this.ensureInit();
-    return this.cache.get();
+    try {
+      return await this.cache.get();
+    } catch (e: any) {
+      this.logger.error(`getAllCached(): load failed: ${e?.message || e}`);
+      if (e?.stack) Zotero.debug(e.stack);
+      return [];
+    }
+  }
+
+  /**
+   * Read what search needs of every passage, a few papers at a time and without
+   * passage text or abstracts, which are several times the size of the vectors.
+   */
+  private async loadForCache(): Promise<CachedEmbedding[]> {
+    this.logger.debug('loadForCache(): reading the index...');
+    const paperPks: number[] = ((await Zotero.DB.columnQueryAsync(
+      `SELECT item_pk FROM ${DB_NAME}.items WHERE library_key != 'orphan' ORDER BY item_pk`,
+    )) || []).map(Number);
+
+    const decoder = new VectorDecoder();
+    const rows: CachedEmbedding[] = [];
+    let unreadable = 0;
+    let paper: Pick<CachedEmbedding, 'itemPk' | 'libraryKey' | 'itemKey' | 'itemId' | 'title'> | undefined;
+
+    const onRow = (row: any) => {
+      const column = (index: number) => row.getResultByIndex(index);
+      const itemPk = Number(column(0));
+      // Passages of one paper arrive together: resolve it and keep its strings once.
+      if (paper?.itemPk !== itemPk) {
+        const identity = { libraryKey: column(1), itemKey: column(2) };
+        paper = {
+          itemPk,
+          ...identity,
+          itemId: localItemIDFromIdentity(identity) ?? -1,
+          title: column(3) || '',
+        };
+      }
+      const embedding = decoder.decode(column(7));
+      if (embedding.length === 0) unreadable++;
+      const pageNumber = column(8);
+      const paragraphIndex = column(9);
+      rows.push({
+        ...paper,
+        chunkIndex: Number(column(4)),
+        textSource: (column(5) as TextSourceType) || 'abstract',
+        modelId: column(6) || '',
+        embedding,
+        pageNumber: pageNumber != null ? Number(pageNumber) : undefined,
+        paragraphIndex: paragraphIndex != null ? Number(paragraphIndex) : undefined,
+        noteKey: column(10) || undefined,
+      });
+    };
+
+    for (let start = 0, page = 1; start < paperPks.length; start += CACHE_PAGE_PAPERS, page++) {
+      const last = paperPks[Math.min(start + CACHE_PAGE_PAPERS, paperPks.length) - 1];
+      // One statement keeps a row's columns together, and onRow sidesteps the
+      // multi-column results that Zotero 8 can return empty.
+      await Zotero.DB.queryAsync(
+        `SELECT c.item_pk, i.library_key, i.item_key, i.title, c.chunk_index, c.text_source,
+                c.model_id, c.embedding, c.page_number, c.paragraph_index, c.note_key
+         FROM ${DB_NAME}.chunks c INNER JOIN ${DB_NAME}.items i ON c.item_pk = i.item_pk
+         WHERE c.item_pk BETWEEN ? AND ? AND i.library_key != 'orphan'
+         ORDER BY c.item_pk, c.chunk_index`,
+        [paperPks[start], last],
+        { onRow },
+      );
+      if (page % CACHE_PAGES_PER_GC === 0 && typeof Components !== 'undefined') {
+        await new Promise<void>((resolve) => Components.utils.schedulePreciseGC(resolve));
+      }
+    }
+
+    if (unreadable > 0) this.logger.warn(`loadForCache(): ${unreadable} unreadable embeddings`);
+    this.logger.debug(`loadForCache(): ${rows.length} passages`);
+    return rows;
   }
 
   /**
