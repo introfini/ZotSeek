@@ -47,6 +47,17 @@ test('a sentence is never cut inside a number', () => {
   assert.equal(bestSentence(chunk, 'version of the tool'), 'We used version 2.5 of the tool on all data.');
 });
 
+test('a decimal without a leading zero stays whole', () => {
+  for (const sentence of [
+    'The effect was significant (p < .05) in all of the groups tested.',
+    'The two measures correlated strongly, r = .43 in the sample.',
+    'The difference held in the second study, p<.001 throughout.',
+  ]) {
+    assert.deepEqual(displaySentences(`${sentence} A second sentence follows here.`),
+      [sentence, 'A second sentence follows here.']);
+  }
+});
+
 test('a web address stays whole', () => {
   assert.deepEqual(displaySentences('The code is at www.example.org/tools/readme.md for everyone. A second sentence follows here.'),
     ['The code is at www.example.org/tools/readme.md for everyone.', 'A second sentence follows here.']);

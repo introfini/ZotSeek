@@ -22,10 +22,16 @@ const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hang
  */
 const ABBREVIATION_END = /(?:^|[^\p{L}\p{M}\p{N}])(?:et al|cf|vs|Figs?|Eqs?|Nos?|pp?|Sect?|Dr|Mr|Ms|etc|e\.g|i\.e|[a-zA-Z])\.$/u;
 
+/**
+ * A stop that opens a number written without a leading zero, as in "p < .05".
+ * A stop after a word is left out: in "model.12" it is a citation number.
+ */
+const LEADING_STOP = /(?:^|[\s(\[=<>≤≥±−–~+-])\.$/;
+
 /** Whether a full stop with no space after it sits inside a number or a name. */
 function isInnerStop(before: string, after: string): boolean {
   if (!before.endsWith('.')) return false;
-  if (/\d\.$/.test(before) && /^\d/.test(after)) return true;
+  if (/^\d/.test(after) && (/\d\.$/.test(before) || LEADING_STOP.test(before))) return true;
   // Before a capital it is a lost space, before a lone digit a citation number
   return /^\p{Ll}/u.test(after);
 }
@@ -69,7 +75,8 @@ export function matchedText(chunkText: string, title: string): string {
 /**
  * Sentences fit to be shown on their own. Abbreviations, decimals and web
  * addresses are rejoined here and not in splitIntoSentences(), which also
- * decides the passages that are embedded. Fragments of 20 characters or fewer are dropped.
+ * decides the passages that are embedded. Fragments of 20 characters or fewer
+ * are dropped.
  */
 export function displaySentences(text: string): string[] {
   const sentences: string[] = [];
