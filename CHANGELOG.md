@@ -2,7 +2,7 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
-## [Unreleased]
+## [1.23.1] - 2026-12-24
 
 ### Fixed
 - Zotero 11: ZotSeek's context menus were missing for the whole session when Zotero had been closed with a PDF or note tab in front, and in any window without a library tab when ZotSeek was installed, updated or enabled. They are now added to every main window.
