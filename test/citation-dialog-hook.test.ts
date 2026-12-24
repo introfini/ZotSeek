@@ -74,6 +74,7 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
   const heights: number[] = [];
   const ends: string[] = [];
   let resizing = 0;
+  const waiting = new Set<any>();
   const lists: Record<string, { sections: any[]; line: ListMessage; selected: number | null }> = {
     list: { sections: [], line: null, selected: null },
     library: { sections: [], line: null, selected: null },
@@ -287,7 +288,7 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
               resolve();
             },
           });
-        }, 10);
+        }, dialog.startsAfter);
       });
       if (version === 11) await animation;
     }
@@ -327,9 +328,14 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
       // A search left without an answer must not keep the test run waiting
       if (ms >= 5000) return setTimeout(step, ms).unref();
       resizing++;
-      return setTimeout(() => { resizing--; step(); }, ms);
+      const timer = setTimeout(() => { waiting.delete(timer); resizing--; step(); }, ms);
+      waiting.add(timer);
+      return timer;
     },
-    clearTimeout,
+    clearTimeout: (timer: any) => {
+      if (waiting.delete(timer)) resizing--;
+      clearTimeout(timer);
+    },
     document: {
       body: {},
       documentElement: { setAttribute(name: string, value: string) { ends.push(`${name}=${value}`); } },
@@ -367,6 +373,8 @@ function fakeDialog({ filterLibraryIDs, version = 11 }: Options = {}) {
     redrawError: null as null | Error,
     /** Set to an array, it gets what ends each resize, for the test to call. */
     heldAnimations: null as null | Array<() => void>,
+    /** How long after a resize has measured it starts, in ms. */
+    startsAfter: 10,
     /** Makes a resize fail while it measures. */
     resizeError: null as null | Error,
     /** Every resize asked for has started and ended. */
@@ -1119,11 +1127,15 @@ describe('how the window moves', { concurrency: true }, () => {
       }
 
       test('a redraw of ours that fails: to what is left in the list', async () => {
-        const { dialog, type, answer, moves } = await opened();
-        await type(SENTENCE);
-        dialog.redrawError = new Error('no header');
-        await answer(SENTENCE, EIGHT_HITS);
-        assert.deepEqual(moves(), [NOTHING]);
+        for (const [room, before] of [[250, []], [NOTHING, [LINE]]] as const) {
+          const { dialog, type, answer, moves } = await opened();
+          dialog.win.height = room;
+          await type(SENTENCE);
+          assert.deepEqual(moves(), before);
+          dialog.redrawError = new Error('no header');
+          await answer(SENTENCE, EIGHT_HITS);
+          assert.deepEqual(moves(), [NOTHING]);
+        }
       });
 
       for (const waits of [true, false]) {
@@ -1175,6 +1187,109 @@ describe('how the window moves', { concurrency: true }, () => {
           await dialog.resized();
           assert.deepEqual(moves(), [NOTHING], name);
         }
+      });
+
+      // One of Zotero's that starts over our results, and ends at each moment of the next search
+      for (const ends of ['before the list is emptied', 'after it', 'after the failure']) {
+        test(`a search of Zotero's that fails, with an older redraw that ends ${ends}: to what is left`, async () => {
+          const { dialog, type, answer, moves } = await opened();
+          const { listLayout, SearchHandler } = dialog;
+          await type(SENTENCE);
+          await answer(SENTENCE, EIGHT_HITS);
+          moves();
+          const [slow, open, library] = [deferred(), deferred(), deferred()];
+          dialog.hold(slow.promise);
+          const older = listLayout.refreshItemsList();
+          const { refreshSelectedAndOpenItems } = SearchHandler;
+          SearchHandler.refreshSelectedAndOpenItems = async function () {
+            await open.promise;
+            await refreshSelectedAndOpenItems.call(this);
+          };
+          SearchHandler.refreshLibraryItems = () => library.promise;
+          const failed = assert.rejects(listLayout.search(OTHER, { skipDebounce: true }), /zotero/);
+          const steps = [
+            async () => { open.resolve(); await drain(); },
+            async () => { library.reject(new Error('zotero')); await failed; await drain(); },
+          ];
+          const order = ['before the list is emptied', 'after it', 'after the failure'].indexOf(ends);
+          steps.splice(order, 0, async () => { slow.resolve(); await older; await drain(); });
+          for (const step of steps) await step();
+          await dialog.resized();
+          assert.equal(dialog.ours(), null);
+          assert.equal(moves().at(-1), NOTHING);
+        });
+      }
+
+      test('a line that goes with a redraw of Zotero\'s that fails: back to where Zotero has it', async () => {
+        const { dialog, type, moves } = await opened();
+        dialog.win.height = NOTHING;
+        await type(SENTENCE);
+        assert.deepEqual(moves(), [LINE]);
+        dialog.win.DIALOG_STATE.type = 'annotations';
+        dialog.redrawError = new Error('no header');
+        await assert.rejects(dialog.listLayout.refreshItemsList(), /no header/);
+        await drain();
+        await dialog.resized();
+        assert.equal(dialog.list.line, null);
+        assert.deepEqual(moves(), [NOTHING]);
+      });
+
+      const early: Array<[string, (d: Dialog, answer: (text: string, found: null) => Promise<void>) => Promise<void>]> = [
+        ['no outcome', (_dialog, answer) => answer(SENTENCE, null)],
+        ['a text that is no statement', (dialog) => dialog.listLayout.search('hi', { skipDebounce: true })],
+        ['a citation type we do not search for', async (dialog) => {
+          dialog.win.DIALOG_STATE.type = 'annotations';
+          await dialog.listLayout.refreshItemsList();
+        }],
+      ];
+      for (const [name, happens] of early) {
+        test(`${name}, before the resize for the line has started: back to where Zotero has it`, async () => {
+          const { dialog, answer, moves } = await opened();
+          dialog.win.height = NOTHING;
+          dialog.startsAfter = 60; // later than one of ours that follows
+          await dialog.type(SENTENCE);
+          await new Promise((r) => setTimeout(r, 30));
+          assert.deepEqual(moves(), []);
+          await happens(dialog, answer);
+          await drain();
+          await dialog.resized();
+          assert.equal(dialog.list.line, null);
+          assert.equal(dialog.win.height, NOTHING);
+        });
+      }
+
+      test('our results go while Zotero draws them: to what is left in the list', async () => {
+        const { dialog, type, answer, moves } = await opened();
+        await type(SENTENCE);
+        await answer(SENTENCE, EIGHT_HITS);
+        moves();
+        const slow = deferred();
+        dialog.hold(slow.promise);
+        const zoteros = dialog.listLayout.refreshItemsList();
+        dialog.win.DIALOG_STATE.type = 'annotations';
+        slow.resolve();
+        await zoteros;
+        await drain();
+        await dialog.resized();
+        assert.equal(dialog.ours(), null);
+        assert.equal(moves().at(-1), NOTHING);
+      });
+
+      test('a redraw of Zotero\'s from under our line, after one for a match: to what is in the list', async () => {
+        const { dialog, type, moves } = await opened();
+        dialog.matches['doe 1999'] = { found: [1, 2].map(item) };
+        await type(SENTENCE);
+        const slow = deferred();
+        dialog.hold(slow.promise);
+        const older = dialog.listLayout.refreshItemsList();
+        await type('doe 1999');
+        assert.deepEqual(moves(), [130]);
+        slow.resolve();
+        await older;
+        await drain();
+        await dialog.resized();
+        assert.deepEqual(dialog.nodes(), []); // as Zotero alone leaves it
+        assert.deepEqual(moves(), [NOTHING]);
       });
 
       test('a search of Zotero\'s that fails with nothing of ours about: not at all', async () => {
@@ -1267,6 +1382,40 @@ describe('how the window moves', { concurrency: true }, () => {
         assert.deepEqual(moves(), [NOTHING]);
       });
 
+      test('a search of Zotero\'s soon after letting go: to what it finds', async () => {
+        const wrong: string[] = [];
+        await Promise.all([0, 4, 8, 12, 16, 20, 24, 28].map(async (ms) => {
+          const { dialog, type, answer, unhook, moves } = await opened();
+          dialog.matches['doe 1999'] = { found: [1, 2, 3, 4, 5, 6, 7, 8].map(item) };
+          await type(SENTENCE);
+          await answer(SENTENCE, EIGHT_HITS);
+          moves();
+          unhook();
+          await new Promise((r) => setTimeout(r, ms));
+          await type('doe 1999');
+          if (dialog.win.height !== EIGHT) wrong.push(`${ms} ms after: ${moves()}`);
+        }));
+        assert.deepEqual(wrong, []);
+      });
+
+      test('letting go before a search of Zotero\'s fails: to what is left in the list', async () => {
+        const { dialog, type, answer, unhook, moves } = await opened();
+        await type(SENTENCE);
+        await answer(SENTENCE, EIGHT_HITS);
+        moves();
+        const library = deferred();
+        dialog.SearchHandler.refreshLibraryItems = () => library.promise;
+        const failed = assert.rejects(dialog.listLayout.search(OTHER, { skipDebounce: true }), /zotero/);
+        await drain();
+        unhook();
+        await dialog.resized();
+        library.reject(new Error('zotero'));
+        await failed;
+        await drain();
+        await dialog.resized();
+        assert.deepEqual(moves(), [NOTHING]);
+      });
+
       test('typing on as the outcome is drawn: nothing until Zotero has searched', async () => {
         for (const [matches, height] of [[{}, NOTHING], [{ open: [1, 2, 3, 4, 5, 6, 7, 8].map(item) }, EIGHT]] as const) {
           const { dialog, type, moves } = await opened({ find: async () => [] });
@@ -1275,6 +1424,7 @@ describe('how the window moves', { concurrency: true }, () => {
           const pause = deferred();
           dialog.typingPause = pause.promise;
           const typing = type('doe 1999');
+          moves(); // on a busy machine the outcome can have had its resize
           await new Promise((r) => setTimeout(r, 40));
           assert.deepEqual(moves(), []);
           pause.resolve();
@@ -1326,6 +1476,29 @@ describe('how the window moves', { concurrency: true }, () => {
         await type(SENTENCE);
         assert.deepEqual(own, [['hi', true], [OTHER, true], [SENTENCE, true]]);
       });
+
+      test('redraws of Zotero\'s that overlap with nothing of ours about: nothing from us', async () => {
+        const { dialog, moves } = await opened();
+        const { listLayout } = dialog;
+        const resizes: boolean[] = [];
+        const { resizeWindow } = Object.getPrototypeOf(listLayout);
+        Object.getPrototypeOf(listLayout).resizeWindow = function () {
+          resizes.push(this === listLayout);
+          return resizeWindow.call(this);
+        };
+        const redraws = dialog.redraws.length;
+        const slow = deferred();
+        dialog.hold(slow.promise);
+        const older = listLayout.refreshItemsList();
+        await listLayout.refreshItemsList();
+        slow.resolve();
+        await older;
+        await drain();
+        await dialog.resized();
+        assert.equal(dialog.redraws.length, redraws + 2);
+        assert.deepEqual(resizes, [true, true]);
+        assert.deepEqual(moves(), []);
+      });
     });
   }
 
@@ -1369,6 +1542,37 @@ describe('how the window moves', { concurrency: true }, () => {
     });
   }
 });
+
+// Not with the ones above, whose clocks this many dialogs would hold up
+for (const version of [8, 9, 11] as const) {
+  test(`Zotero ${version}: no outcome, at any moment of the resize for the line: back to an empty list`, async () => {
+    const outcomes = {
+      'nothing searched': async () => null,
+      'an error': async () => { throw new Error('model'); },
+    };
+    const wrong: string[] = [];
+    await Promise.all(Object.entries(outcomes).flatMap(([name, outcome]) =>
+      Array.from({ length: 45 }, async (_, ms) => {
+        const dialog = fakeDialog({ version });
+        let answered = false;
+        hook(dialog, {}, {
+          hasPassages: () => new Promise((r) => setTimeout(() => r(true), 8)),
+          find: async () => {
+            await new Promise((r) => setTimeout(r, ms));
+            answered = true;
+            return outcome();
+          },
+        });
+        dialog.win.height = 50;
+        await dialog.type(SENTENCE);
+        await until(() => answered);
+        await drain();
+        await dialog.resized();
+        if (dialog.win.height !== 50) wrong.push(`${name} after ${ms} ms: ${dialog.heights}`);
+      })));
+    assert.deepEqual(wrong, []);
+  });
+}
 
 describe('the dialog moves on during our search', () => {
   const moves: Record<string, (dialog: Dialog) => void> = {
@@ -1470,6 +1674,38 @@ describe('overlapping redraws', () => {
     await drain();
     assert.deepEqual(dialog.ours(), [1]);
     assert.equal(dialog.list.line, null);
+  });
+
+  test('one of ours, finished after one of Zotero\'s for a new text, does not lose its matches', async () => {
+    const dialog = fakeDialog();
+    dialog.matches['doe 1999'] = { found: [1, 2].map(item) };
+    const answer = deferred<RelatedHit[] | null>();
+    const slow = deferred();
+    hook(dialog, { [SENTENCE]: answer.promise });
+    await dialog.type(SENTENCE);
+    dialog.hold(slow.promise);
+    answer.resolve(null);
+    await drain();
+    await dialog.type('doe 1999');
+    slow.resolve();
+    await drain();
+    assert.deepEqual(dialog.nodes().map((n: any) => n.id), [1, 2]);
+  });
+
+  test('one of Zotero\'s with our results, finished after one for a new text, does not lose its matches', async () => {
+    const dialog = fakeDialog();
+    dialog.matches['doe 1999'] = { found: [1, 2].map(item) };
+    const slow = deferred();
+    hook(dialog, { [SENTENCE]: hits(3) });
+    await dialog.type(SENTENCE);
+    assert.deepEqual(dialog.ours(), [3]);
+    dialog.hold(slow.promise);
+    const older = dialog.listLayout.refreshItemsList();
+    await dialog.type('doe 1999');
+    slow.resolve();
+    await older;
+    await drain();
+    assert.deepEqual(dialog.nodes().map((n: any) => n.id), [1, 2]);
   });
 
   test('the line\'s redraw, finished after the one of the results, does not lose them', async () => {
