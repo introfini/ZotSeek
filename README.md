@@ -19,6 +19,7 @@ Find similar papers by **meaning**, not just keywords. 100% local, no data leave
 - 🤖 **AI Agent Access (MCP)** - Let Claude Code and other MCP clients search your library, fully local and opt-in ([docs](docs/MCP.md))
 - 🔍 **Find Similar Documents** - Right-click any paper → discover related research
 - 📖 **Search from PDF Selection** - Select text while reading → right-click → find documents about that concept
+- 📚 **Related Passages When Citing** - Type or paste a sentence in Zotero's Add/Edit Citation dialog and see the papers in your library that discuss it, each with a passage ([details](#related-passages-in-the-citation-dialog))
 - 🔎 **Natural Language Search** - Search with queries like "machine learning in healthcare"
 - 🔀 **Multi-Query Search** - Combine up to 4 queries with AND/OR logic to find topic intersections
 - 📝 **Your Notes, Searched Too** - Optionally index the text of notes attached to an item, so what you wrote is findable alongside the paper itself; off by default, and existing items are back-filled on demand
@@ -725,6 +726,23 @@ This is useful for:
 - Finding additional sources on a specific topic
 - Discovering related work mentioned in a paper
 
+### Related Passages in the Citation Dialog
+
+Zotero's Add/Edit Citation dialog searches titles, creators and years. With ZotSeek you can also type or paste the sentence you are writing:
+
+1. Open the dialog from your word processor as usual, in **List** mode
+2. Type or paste the sentence
+3. If Zotero's own search matches nothing, a **Related passages** section lists up to 8 indexed papers close to the sentence, each with a passage from it
+4. Read the passage, then pick the paper as you would any other
+
+A paper that is close in meaning does not necessarily support your sentence: it can be on the same subject and say something else, or the opposite. The passage is there so you can check.
+
+- **When it appears:** Zotero's search always runs first, and when it matches something (by title, or by author and year) the dialog behaves as it does without ZotSeek. The text has to read as a statement: at least four words, three of them carrying meaning, or six Chinese, Japanese or Korean characters. It does not appear in Library mode or when adding notes or annotations.
+- **What it searches:** papers indexed with the active embedding model, so index your library first. When nothing is close enough, the dialog says so. Your notes are never searched or shown here.
+- **Page and locator:** "PDF p. 4" is the page of the PDF, which may differ from the printed page. For a paper picked from this section, a locator in your sentence ("chapter 5") is not put in the citation.
+- **Speed:** on a Mac with Apple Silicon and a library of 2,601 papers, the first sentence after starting Zotero took 1.9 s (4.2 s the one time ZotSeek measures what counts as close for a model) and later ones 0.55 to 0.7 s.
+- **Turning it off:** **Settings → ZotSeek → Search Settings → "Show related passages when adding a citation"**. The change applies to the next dialog you open.
+
 ### Auto-Index New Papers
 
 ZotSeek can automatically index papers as you add them to your library:
@@ -818,6 +836,7 @@ Preferences are stored in Zotero's preferences system:
 |------------|---------|-------------|
 | `zotseek.minSimilarityPercent` | `30` | Minimum similarity % for semantic matches; keyword matches are never filtered by it |
 | `zotseek.topK` | `20` | Maximum number of results |
+| `zotseek.citationDialog.enabled` | `true` | Show related passages in Zotero's Add/Edit Citation dialog |
 | `zotseek.autoIndex` | `false` | Automatically index new papers when added |
 | `zotseek.autoIndexDelay` | `10` | Seconds to wait after last item before auto-indexing (1-300) |
 | `zotseek.noteIndexDelay` | `60` | Seconds to wait after a note edit before re-indexing its parent (requires `zotseek.autoIndex`) |

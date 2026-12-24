@@ -17,7 +17,12 @@ A comprehensive guide to how semantic and hybrid search works in ZotSeek.
 5. [Semantic Search Pipeline](#semantic-search-pipeline)
    - [MaxSim Aggregation](#maxsim-aggregation)
    - [Parent-Child Retrieval Pattern](#parent-child-retrieval-pattern)
-6. [Chunking Strategy](#chunking-strategy)
+6. [Related Passages in the Citation Dialog](#related-passages-in-the-citation-dialog)
+   - [When It Runs](#when-it-runs)
+   - [Relevance Floor](#relevance-floor)
+   - [Choosing and Ordering Passages](#choosing-and-ordering-passages)
+   - [Hooking the Dialog](#hooking-the-dialog)
+7. [Chunking Strategy](#chunking-strategy)
    - [Trade-offs: Chunk Size Selection](#trade-offs-chunk-size-selection)
    - [Version-Aware Defaults](#version-aware-defaults)
    - [Paragraph-Based Chunking](#paragraph-based-chunking)
@@ -28,20 +33,20 @@ A comprehensive guide to how semantic and hybrid search works in ZotSeek.
    - [Note Backfill for Already-Indexed Items](#note-backfill-for-already-indexed-items)
    - [Partial Writes: Failed Chunks Never Count as Indexed](#partial-writes-failed-chunks-never-count-as-indexed)
    - [Index Repair (Verify and Repair Index)](#index-repair-verify-and-repair-index)
-7. [Section-Aware Chunking](#section-aware-chunking)
+8. [Section-Aware Chunking](#section-aware-chunking)
    - [References Filtering](#references-filtering)
-8. [Performance Optimizations](#performance-optimizations)
+9. [Performance Optimizations](#performance-optimizations)
    - [Embedding Reuse on Re-Index](#embedding-reuse-on-re-index)
-9. [Embedding Model Registry](#embedding-model-registry)
-   - [Curated Model Set](#curated-model-set)
-   - [Partitioned Search by Model](#partitioned-search-by-model)
-   - [Switching Models](#switching-models)
-   - [Server-Backed Embeddings](#server-backed-embeddings)
-10. [Database Schema](#database-schema)
+10. [Embedding Model Registry](#embedding-model-registry)
+    - [Curated Model Set](#curated-model-set)
+    - [Partitioned Search by Model](#partitioned-search-by-model)
+    - [Switching Models](#switching-models)
+    - [Server-Backed Embeddings](#server-backed-embeddings)
+11. [Database Schema](#database-schema)
     - [Stable Identity (Schema v8)](#stable-identity-schema-v8)
     - [Per-Model Embeddings (Schema v9)](#per-model-embeddings-schema-v9)
     - [Note Identity (Schema v10)](#note-identity-schema-v10)
-11. [Query Analysis](#query-analysis)
+12. [Query Analysis](#query-analysis)
     - [Resolving Keyword Matches to Papers](#resolving-keyword-matches-to-papers)
     - [Keyword Scoring](#keyword-scoring)
 
@@ -264,6 +269,8 @@ It is deliberately **not** applied to the fused result set, which means a keywor
 Measured on a 15,000-item library with the threshold at the user's 70%: `RCIS 2025` in hybrid mode returned **0 results**, while the same query at 0.3 returned 10, including the article whose note contains the string. Ordinary semantic queries were unaffected either way.
 
 The back-fill introduced in 1.21.0 (issue #44) is still there, and keyword-only hits still arrive with a score and a citable chunk. What changed in 1.22.0 is that the score is **reported, not enforced**: it tells the reader how semantically related the hit also happens to be, and nothing is filtered on it.
+
+The citation dialog applies a floor of its own on top of this one (see [Relevance Floor](#relevance-floor)); the search dialog, Find Similar and the MCP/REST endpoints do not.
 
 ### Which Chunk Represents a Keyword Hit
 
@@ -541,7 +548,7 @@ The matched passage is fetched lazily, only for the rows the user will actually 
     4. result.chunkText is now set → UI shows it on hover
 ```
 
-`getChunkTexts()` issues one `valueQueryAsync` per `(item_pk, chunk_index)` pair in parallel (bounded by `topK`), following the Zotero 8 single-column query convention. No schema change is involved: `chunk_text` has been stored in the `chunks` table since the v6 normalization.
+`getChunkTexts()` issues one `valueQueryAsync` per `(item_pk, chunk_index)` pair, for the active model (each model cuts its passages differently, so the pair alone does not identify a passage), in parallel (bounded by `topK`), following the Zotero 8 single-column query convention. No schema change is involved: `chunk_text` has been stored in the `chunks` table since the v6 normalization.
 
 The UI (`SearchResultsTable`) renders `chunkText` as a floating tooltip on row hover, windowed around the first matched query term and with those terms highlighted (keyword/hybrid modes only).
 
@@ -612,6 +619,72 @@ const key = returnAllChunks
   ? `${itemId}-${chunkIndex}`  // Unique per chunk
   : String(itemId);            // Unique per paper
 ```
+
+---
+
+## Related Passages in the Citation Dialog
+
+Zotero's Add/Edit Citation dialog matches title, creator and year. `src/ui/citation-dialog.ts` adds a section of semantic matches to each dialog that opens.
+
+```
+typed text
+    │
+    ▼
+Zotero's own search (always first, never waits for ours)
+    │
+    ├── matched something ──► nothing else happens
+    │
+    ▼
+looksLikeStatement(text)?  ──► no: nothing else happens
+    │ yes
+    ▼
+findRelatedPassages(text, libraries of the dialog)        src/core/related-passages.ts
+    │   floor = max(model floor, Min similarity)
+    │   best passage per paper, notes left out, top 30
+    │   reorder by shared words
+    ▼
+up to 8 papers not already cited, each with one sentence of its passage
+```
+
+### When It Runs
+
+| Condition | Detail |
+|-----------|--------|
+| Setting on | `citationDialog.enabled`, read when each dialog opens |
+| List mode, citing items | Not Library mode, notes or annotations |
+| Zotero matched nothing | No result among found, open, selected or cited items |
+| Text reads as a statement | At least four words, three of them longer than two characters and neither stopwords nor numbers; or six CJK characters |
+| Something to search | At least one non-note passage indexed under the active model, in the libraries the dialog allows |
+
+Opening the dialog loads nothing: the model and the index load on the first statement. The sentence is embedded as typed, with its punctuation, not as the cleaned text Zotero searches for. While the search runs a line says so, and after 15 seconds the line goes away.
+
+### Relevance Floor
+
+Every sentence is close to something, and the score that "unrelated" reaches differs between models. `src/core/relevance-floor.ts` measures it: 20 fixed sentences on unrelated subjects are embedded as queries, the best score of each over the whole index (notes left out) is taken, and `m` is the median of the 20.
+
+```
+floor = max(m + 0.15 * (1 - m), minSimilarityPercent / 100)
+```
+
+`m` is stored per model in the `relevanceFloor` preference, as `{ version, median, papers }`. It is measured again when the model has no entry, when the calibration version changes, or when the number of indexed papers has moved by more than 25%.
+
+### Choosing and Ordering Passages
+
+- Note passages are removed before the best passage per paper is chosen (`SearchOptions.candidateFilter`), so a paper whose note matches best is judged by its own text.
+- The 30 best papers above the floor are reordered by `score + 0.33 * (1 - m) * overlap`. `overlap` is the share of the sentence's meaningful words found in the title and passage, rarer words among the 30 counting more. Words are compared by their first seven letters. CJK words are not counted, so CJK order stays as scored. The floor is always checked against the original score.
+- The text shown is the sentence of the passage that shares most words with what was typed, or the first one when none does, clamped to two lines. The tooltip holds the passage, up to 1,500 characters.
+- "PDF p. N" is shown when the item has a PDF and the passage is not the title and abstract.
+
+On 70 sentences with one citation each, in a library of 2,601 papers with the default model, the cited paper was in the first 5 for 36 and in the first 8 for 39, counting other suitable papers as misses. 28 of 30 sentences on subjects the library does not cover showed nothing. Closeness is not support, and no score here tells the two apart, so the passage is always shown.
+
+### Hooking the Dialog
+
+The dialog is Zotero's own window with no plugin API. `src/ui/citation-dialog-hook.ts` overrides methods on the objects of that one window, never on their classes:
+
+- It first checks that every member it uses exists. If one is missing, the dialog is left alone.
+- Zotero's method runs first, and an error in ours leaves Zotero's results as they are.
+- A paper picked from our section does not take a locator from the typed text, which would read "chapter 5" in a sentence as the locator of the citation.
+- Stopping the plugin removes the overrides from open dialogs.
 
 ---
 
@@ -1008,33 +1081,27 @@ See [Chunking Strategy](#chunking-strategy) for detailed trade-offs. Summary:
 
 ### Embedding Cache
 
+Search scores passages from an in-memory copy of the index (`src/core/embedding-cache.ts`).
+
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                      CACHING ARCHITECTURE                            │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  FIRST SEARCH (cache miss):                                         │
-│  ┌──────────┐     ┌──────────┐     ┌──────────┐                    │
-│  │  Query   │ ──► │  SQLite  │ ──► │  Cache   │                    │
-│  │          │     │  (disk)  │     │  (RAM)   │                    │
-│  └──────────┘     └──────────┘     └──────────┘                    │
-│       │                                  │                          │
-│       │         ~200ms load              │                          │
-│       └──────────────────────────────────┘                          │
-│                                                                      │
-│  SUBSEQUENT SEARCHES (cache hit):                                   │
-│  ┌──────────┐     ┌──────────┐                                     │
-│  │  Query   │ ──► │  Cache   │  ──► Results in <50ms               │
-│  │          │     │  (RAM)   │                                      │
-│  └──────────┘     └──────────┘                                     │
-│                                                                      │
-│  CACHE CONTENTS:                                                    │
-│  • Pre-normalized Float32Arrays (ready for dot product)            │
-│  • Item metadata (title, authors, year)                            │
-│  • ~75MB for 1000 papers                                           │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
+first search ──► SQLite ──► decode ──► cache ──► score
+later searches ───────────────────────► cache ──► score
+any write to the index ──► cache dropped, read again by the next search
 ```
+
+**Contents:** one unit-length `Float32Array` per passage (3 KB at 768 dimensions), with item identity, title, chunk index, page, paragraph, text source and model. No passage text or abstracts.
+
+**Lifetime:** the cache does not expire. Every write path calls `invalidate()`, as does losing and restoring the database attachment. The write count is kept on the `Zotero` object, so the copies held by the plugin and by each search dialog all see it. A load that a write overtakes is returned to whoever was waiting and not kept.
+
+**Loading:** `loadForCache()` reads 50 papers per query and has garbage collected every 8 queries, so rows already decoded do not pile up. `src/core/vector-decoder.ts` decodes base64 (or legacy JSON) straight into shared blocks.
+
+On a Mac with Apple Silicon and a library of 2,601 papers (about 150,000 passages), compared with 1.23.1:
+
+| | Before | Now |
+|---|--------|-----|
+| Loading the index | 5.3 s | 1.0 s |
+| First search after starting Zotero | 5.7 s | 1.5 s |
+| Peak memory above rest for that search, model included | 6.1 GB | 1.6 GB |
 
 ### Embedding Reuse on Re-Index
 
@@ -1090,7 +1157,7 @@ Tested on MacBook Pro M3:
 | Model loading | ~1.5 seconds |
 | Index 1 chunk | ~3 seconds |
 | Index 10 papers (40 chunks) | ~2 minutes |
-| First search | ~200ms |
+| First search | ~200ms on a small library (see [Embedding Cache](#embedding-cache) for a large one) |
 | Subsequent searches | <50ms |
 | Hybrid search | ~150ms |
 
@@ -1391,6 +1458,9 @@ Maximum: 1.00 (100%)
 | `hybridSearch.semanticWeightPercent` | `50` | Balance (0=keyword, 100=semantic) |
 | `hybridSearch.rrfK` | `60` | RRF constant (higher = more weight to top ranks) |
 | `hybridSearch.autoAdjustWeights` | `true` | Auto-adjust based on query analysis |
+| `minSimilarityPercent` | `30` | Minimum similarity of semantic matches |
+| `citationDialog.enabled` | `true` | Related passages in Zotero's citation dialog |
+| `relevanceFloor` | unset | Measured per model by ZotSeek, not a user setting (see [Relevance Floor](#relevance-floor)) |
 
 ### Chunking Settings
 

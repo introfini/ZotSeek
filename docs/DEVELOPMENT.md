@@ -3140,10 +3140,11 @@ Cache embeddings with pre-normalized Float32Arrays for 4-5x faster searches:
 | Subsequent | ~200ms | <50ms | **4-5x faster** |
 
 **Key techniques:**
-- Cache expires after 5 minutes
+- The cache does not expire by time: it is kept until the index is written to
 - Pre-normalize vectors so similarity = dot product
 - Use Float32Array (50% less memory than JS arrays)
-- Invalidate cache on any data mutation (put, delete, clear)
+- Invalidate the cache on every write to the index, a partial or failed one included (`finally`); a write path that does not leaves searches wrong until Zotero restarts
+- Search dialogs are separate bundles with their own copy, so the write count they all check lives on the `Zotero` object (`src/core/embedding-cache.ts`)
 
 ### 16. Academic-Aware Document Chunking
 

@@ -2,6 +2,29 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Related passages in Zotero's citation dialog.** Type or paste a sentence in the Add/Edit Citation dialog (List mode, citing items): when Zotero's own title, creator and year search matches nothing, a **Related passages** section lists up to 8 indexed papers close to the sentence, each with a passage from it and, when known, the PDF page. A paper that is close in meaning does not necessarily support the sentence, so read the passage. When nothing is close enough the dialog says so. Notes are never searched or shown there, papers already in the citation are not repeated, and a locator in the sentence ("chapter 5") is not put in the citation for a paper picked from the section. On by default; turn it off under **Settings → ZotSeek → Search Settings**. In English and Chinese (zh-CN).
+- On 70 sentences with one citation each, searched in a library of 2,601 papers, the paper actually cited was in the first 5 results for 36 and in the first 8 for 39. Other suitable papers count as misses in these figures. Of 30 sentences on subjects the library does not cover, 28 showed nothing.
+
+### Changed
+- The index now stays in memory until something changes it. It used to be read again on the first search more than five minutes after it was loaded.
+- Loading it is faster and takes much less memory. On a Mac with Apple Silicon and a library of 2,601 papers (about 150,000 passages): loading went from 5.3 s to 1.0 s, the first search after starting Zotero from 5.7 s to 1.5 s, and the peak memory above rest for that search, model included, from 6.1 GB to 1.6 GB. The top 20 results were the same.
+
+### Fixed
+- With a library indexed under more than one embedding model, the passage shown for a result could come from another model's index. Passages now come from the active model everywhere: the search dialog, Find Similar, the MCP server and the REST API.
+
+### Technical
+- Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). For Word, the request was sent to Zotero the way Word's plugin sends it.
+- Not tested: Word on Windows, Google Docs, and Windows and Linux in general.
+- The dialog has no plugin API, so `src/ui/citation-dialog-hook.ts` overrides methods on the objects of each open dialog, after checking that every member it uses exists. See [docs/SEARCH_ARCHITECTURE.md](docs/SEARCH_ARCHITECTURE.md#related-passages-in-the-citation-dialog).
+- The relevance floor is measured per embedding model on 20 fixed off-topic sentences and stored in the pref `zotseek.relevanceFloor`.
+- The cache is loaded in pages of 50 papers without passage text or abstracts (`src/core/vector-decoder.ts`, `src/core/embedding-cache.ts`). Every write to the index invalidates it, including for the copies held by other windows.
+- `SearchOptions` gains `candidateFilter`, and `SearchEngine` gains `bestSimilarity()` and `countPapers()`.
+
+---
+
 ## [1.23.1] - 2026-12-24
 
 ### Fixed
