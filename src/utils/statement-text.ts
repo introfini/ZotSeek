@@ -62,6 +62,15 @@ export function looksLikeStatement(query: string): boolean {
   return words.length >= 3 && text.split(/\s+/).length >= 4;
 }
 
+/** Two-letter words that do not name anything, besides the stopwords: particles of names, mostly. */
+const SMALL_WORDS = new Set('al da de di do du el en et he if la le me my no so um up us vs'.split(' '));
+
+/** The words that name a concept. Unlike contentWords(), two letters are enough: "AI ethics". */
+function termWords(text: string): string[] {
+  const words = (text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  return words.filter((w) => w.length > 1 && !STOPWORDS.has(w) && !SMALL_WORDS.has(w) && !/^\d+$/.test(w));
+}
+
 /**
  * Whether to search for the typed text: a statement, or two or more words that
  * can name a concept ("white box paradox"). An author or a year is what Zotero's
@@ -70,21 +79,32 @@ export function looksLikeStatement(query: string): boolean {
 export function isWorthSearching(query: string): boolean {
   if (looksLikeStatement(query)) return true;
   if (/(?:^|\D)(?:1[5-9]|20)\d\d(?!\d)/.test(query || '')) return false;
-  return contentWords(query).filter((w) => !/^\d+$/.test(w)).length >= 2;
+  return termWords(query).length >= 2;
 }
 
-/** A word without its plural and cut to 7 letters, so that two forms of it compare equal. */
-function wordRoot(word: string): string {
-  return (word.length > 3 ? word.replace(/s$/, '') : word).slice(0, 7);
+/**
+ * Whether the text can be the name of a concept, by the words that carry it:
+ * "the white box paradox" is one too, though it has the length of a statement.
+ */
+export function isTerm(query: string): boolean {
+  const count = termWords(query).length;
+  return !hasCjk(query) && count >= 2 && count <= 3;
+}
+
+/** Whether one word is the other, or its plural. */
+function sameWord(a: string, b: string): boolean {
+  const isOrPlural = (one: string, many: string) => many === one || many === `${one}s` ||
+    many === `${one}es` || many === one.replace(/y$/, 'ies') || many === one.replace(/is$/, 'es');
+  return isOrPlural(a, b) || isOrPlural(b, a);
 }
 
 /** Whether one sentence of the text has all the words of the term, in any order. */
 export function holdsTerm(text: string, term: string): boolean {
-  const roots = contentWords(term).map(wordRoot);
-  if (!roots.length) return false;
+  const wanted = termWords(term);
+  if (!wanted.length) return false;
   return displaySentences(text).some((sentence) => {
-    const words = new Set(contentWords(sentence).map(wordRoot));
-    return roots.every((root) => words.has(root));
+    const words = termWords(sentence);
+    return wanted.every((w) => words.some((word) => sameWord(w, word)));
   });
 }
 

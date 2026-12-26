@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  bestSentence, contentWords, displaySentences, hasCjk, holdsTerm, isWorthSearching, looksLikeStatement, matchedText,
+  bestSentence, contentWords, displaySentences, hasCjk, holdsTerm, isTerm, isWorthSearching, looksLikeStatement, matchedText,
 } from '../src/utils/statement-text';
 
 test('author, year and short title queries are left to Zotero', () => {
@@ -86,10 +86,10 @@ test('content words and CJK detection, on repeated calls', () => {
 });
 
 test('the name of a concept is worth searching for, an author and year is not', () => {
-  for (const q of ['white box paradox', 'algorithm aversion', 'levels of automation', 'a whole sentence about language models']) {
+  for (const q of ['white box paradox', 'algorithm aversion', 'levels of automation', 'AI ethics', 'trust in AI', 'a whole sentence about language models']) {
     assert.equal(isWorthSearching(q), true, q);
   }
-  for (const q of ['', 'smith', 'paradox', 'smith 2020', 'Smith and Jones 2020', 'smith, jones (1998)', 'the of', 'industry 4.0']) {
+  for (const q of ['', 'smith', 'paradox', 'smith 2020', 'Smith and Jones 2020', 'smith, jones (1998)', 'the of', 'industry 4.0', 'smith et al', 'de la cruz']) {
     assert.equal(isWorthSearching(q), false, q);
   }
 });
@@ -105,6 +105,30 @@ test('a term is found in the plural, the possessive and with small words between
   assert.equal(holdsTerm('These are boundary objects between the two teams.', 'boundary object'), true);
   assert.equal(holdsTerm("This is an instance of Goodhart's law in practice.", 'goodhart law'), true);
   assert.equal(holdsTerm('The level of automation was set by the operator.', 'levels of automation'), true);
+});
+
+test('a plural is found by the singular and the other way round', () => {
+  for (const [term, words] of [
+    ['case study', 'case studies'], ['cognitive biases', 'cognitive bias'], ['trust response', 'trust responses'],
+    ['bias analyses', 'bias analysis'], ['white box', 'white boxes'],
+  ]) {
+    assert.equal(holdsTerm(`We looked at ${words} in this work.`, term), true, term);
+  }
+  assert.equal(holdsTerm('The interaction of internal states was measured.', 'international interact'), false);
+});
+
+test('every word of a term has to be there, those of two letters too', () => {
+  assert.equal(holdsTerm('Trust in artificial agents is hard to build.', 'AI trust'), false);
+  assert.equal(holdsTerm('Trust in AI is hard to build among doctors.', 'AI trust'), true);
+});
+
+test('a term is told by its words, not by its small ones', () => {
+  for (const q of ['white box paradox', 'the white box paradox', 'trust and human reliance', 'trust in AI']) {
+    assert.equal(isTerm(q), true, q);
+  }
+  for (const q of ['paradox', 'retrieval improves accuracy of language models', '检索增强生成可以减少幻觉']) {
+    assert.equal(isTerm(q), false, q);
+  }
 });
 
 test('a text with no words to look for is held by nothing', () => {

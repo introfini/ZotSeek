@@ -4,8 +4,8 @@
  *
  * The name of a concept scores lower than a sentence does, even against the
  * passage that defines it, so for one a passage that says it is enough. Only
- * among the closest papers: that is what leaves out those that merely cite two
- * typed surnames, which the model places nowhere near.
+ * among the closest papers: in a library larger than that, it leaves out those
+ * that merely cite two typed surnames, which the model places nowhere near.
  *
  * Whether the text is worth searching for is the caller's decision, and so is
  * what to leave out of the list (papers already cited) and how much of it to show.
@@ -15,7 +15,7 @@ import { localLibraryIDFromKey } from './identity-resolver';
 import { getActiveModelId } from './model-registry';
 import { ensureMedian, floorFromMedian, overlapWeight } from './relevance-floor';
 import { CandidateFilter, searchEngine, SearchEngine } from './search-engine';
-import { contentWords, hasCjk, holdsTerm, looksLikeStatement, matchedText } from '../utils/statement-text';
+import { contentWords, hasCjk, holdsTerm, isTerm, matchedText } from '../utils/statement-text';
 
 declare const Zotero: any;
 
@@ -121,10 +121,10 @@ export async function findRelatedPassages(
 
   const median = await deps.median(papers, (sentence) => deps.engine.bestSimilarity(sentence, notNotes));
   const floor = Math.max(floorFromMedian(median), deps.minSimilarityPercent() / 100);
-  const isTerm = !looksLikeStatement(text);
+  const term = isTerm(text);
   const results = await deps.engine.search(text, {
     topK: TOP_K,
-    minSimilarity: isTerm ? 0 : floor,
+    minSimilarity: term ? 0 : floor,
     candidateFilter,
   });
 
@@ -132,7 +132,7 @@ export async function findRelatedPassages(
   for (const r of results) {
     // The vector cache marks an item this Zotero does not have with -1.
     if (r.itemId === undefined || r.itemId < 0) continue;
-    if (isTerm && r.similarity < floor && !holdsTerm(matchedText(r.chunkText ?? '', r.title), text)) continue;
+    if (term && r.similarity < floor && !holdsTerm(matchedText(r.chunkText ?? '', r.title), text)) continue;
     passages.push({
       itemPk: r.itemPk,
       itemId: r.itemId,

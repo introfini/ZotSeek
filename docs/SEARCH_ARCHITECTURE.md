@@ -654,7 +654,7 @@ up to 8 papers not already cited, each with one sentence of its passage
 | Setting on | `citationDialog.enabled`, read when each dialog opens |
 | List mode, citing items | Not Library mode, notes or annotations |
 | Zotero matched nothing | No result among found, open, selected or cited items |
-| Text is a statement or a term | Statement: at least four words, three of them longer than two characters and neither stopwords nor numbers; or six CJK characters. Term: at least two such words and no year |
+| Text is a statement or a term | Statement: at least four words, three of them longer than two characters and neither stopwords nor numbers; or six CJK characters. Term: at least two words that are neither stopwords nor numbers, two letters being enough ("AI ethics"), and no year |
 | Something to search | At least one non-note passage indexed under the active model, in the libraries the dialog allows |
 
 Opening the dialog loads nothing: the model and the index load on the first search. The sentence is embedded as typed, with its punctuation, not as the cleaned text Zotero searches for. While the search runs a line says so, and after 15 seconds the line goes away.
@@ -680,9 +680,9 @@ On 70 sentences with one citation each, in a library of 2,601 papers with the de
 
 ### Short Terms
 
-The name of a concept scores lower than a sentence, even against the passage that defines it: "white box paradox" reaches 0.742 where the floor is 0.749. So for text that is not a statement, a paper among the 30 closest is also kept when one sentence of its best passage has all the words of the term (`holdsTerm()`: any order, plural ignored, words cut to seven letters). Neither the floor nor the Min similarity setting applies to those.
+The name of a concept scores lower than a sentence, even against the passage that defines it: "white box paradox" reaches 0.742 where the floor is 0.749. So for text with two or three meaningful words (`isTerm()`, small words not counted), a paper among the 30 closest is also kept when one sentence of its best passage has all the words of the term (`holdsTerm()`: any order, singular or plural). Neither the floor nor the Min similarity setting applies to those.
 
-The limit to the 30 closest is what keeps surnames out. Two surnames appear together in the text of every paper that cites them, but the model places them far from everything (best score 0.47 to 0.61 for 25 pairs, against 0.57 to 0.81 for 51 concepts). None of the 25 pairs found a paper, 43 of the 51 concepts did, and 10 terms on subjects the library does not cover found nothing. The cost is that a paper mentioning the term in passing, with another passage closer to it, is not listed.
+The limit to the 30 closest is what keeps surnames out. Two surnames appear together in the text of every paper that cites them, but the model places them far from everything (best score 0.47 to 0.61 for 25 pairs, against 0.57 to 0.81 for 51 concepts). None of the 25 pairs found a paper, 42 of the 51 concepts did, and 10 terms on subjects the library does not cover found nothing. The cost is that a paper mentioning the term in passing, with another passage closer to it, is not listed. In a library, or a group the dialog is limited to, of 30 papers or fewer every paper is among the closest, so there two surnames do find the papers that cite both. Measured with the default model only.
 
 ### Hooking the Dialog
 

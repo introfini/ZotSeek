@@ -214,8 +214,10 @@ test('a short term also finds passages below the floor that hold its words', asy
       hit(3, 0.741, { chunkText: 'Explanations made people rely on the system more.' }),
     ],
   });
-  const found = await findRelatedPassages('white box paradox', null, deps);
-  assert.deepEqual(found!.map((p) => p.itemPk).sort(), [1, 2]);
+  for (const term of ['white box paradox', 'the white box paradox']) {
+    const found = await findRelatedPassages(term, null, deps);
+    assert.deepEqual(found!.map((p) => p.itemPk).sort(), [1, 2], term);
+  }
   assert.equal(calls.search[0].options.minSimilarity, 0);
   assert.equal(calls.search[0].options.topK, 30);
 });
