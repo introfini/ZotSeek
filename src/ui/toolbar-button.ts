@@ -7,6 +7,7 @@
 import { Logger } from '../utils/logger';
 import { getString } from '../utils/locale';
 import { itemTitle } from '../utils/item-metadata';
+import { inlineThemeColor } from './icon-svg';
 import { searchDialogWithVTable } from './search-dialog-with-vtable';
 import { similarDocumentsWrapper } from './similar-documents-wrapper';
 
@@ -76,7 +77,7 @@ export class ToolbarButton {
         button.setAttribute('onmousedown', '');
 
         // Set the icon (20x20 toolbar version)
-        button.style.listStyleImage = 'url("chrome://zotseek/content/icons/icon-toolbar.svg")';
+        this.setButtonIcon(button);
 
         // Add click handler
         button.addEventListener('click', () => {
@@ -94,6 +95,17 @@ export class ToolbarButton {
   }
 
   /**
+   * Show the icon in the theme's colour. Zotero sets the fill in the rule that
+   * also picks each button's icon, so ours has to bring its own; without it the
+   * icon is black, unreadable in dark mode.
+   */
+  private setButtonIcon(button: any): void {
+    button.style.listStyleImage = 'url("chrome://zotseek/content/icons/icon-toolbar.svg")';
+    button.style.fill = 'currentColor';
+    button.style.setProperty('-moz-context-properties', 'fill, fill-opacity');
+  }
+
+  /**
    * Fallback: Create the toolbar button element from scratch
    */
   private createButtonFallback(doc: any): any {
@@ -104,7 +116,7 @@ export class ToolbarButton {
     button.setAttribute('class', `zotero-tb-button ${this.buttonClass}`);
 
     // Set icon (20x20 toolbar version)
-    button.style.listStyleImage = 'url("chrome://zotseek/content/icons/icon-toolbar.svg")';
+    this.setButtonIcon(button);
 
     // Add click handler
     button.addEventListener('click', () => {
@@ -487,7 +499,7 @@ export class ToolbarButton {
   }
 
   /**
-   * Load and cache an icon SVG
+   * Load and cache an icon SVG, ready to inline in the reader's page
    */
   private async getIcon(src: string): Promise<string> {
     if (this.iconCache[src]) {
@@ -496,8 +508,8 @@ export class ToolbarButton {
 
     try {
       const response = await Zotero.HTTP.request('GET', src, {});
-      this.iconCache[src] = response.response;
-      return response.response;
+      this.iconCache[src] = inlineThemeColor(response.response);
+      return this.iconCache[src];
     } catch (error) {
       this.logger.error('Failed to load icon:', src, error);
       return '';

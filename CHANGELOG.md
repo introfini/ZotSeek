@@ -9,6 +9,7 @@ All notable changes to ZotSeek - Semantic Search for Zotero will be documented i
 - On 70 sentences with one citation each, searched in a library of 2,601 papers, the paper actually cited was in the first 5 results for 36 and in the first 8 for 39. Other suitable papers count as misses in these figures. Of 30 sentences on subjects the library does not cover, 28 showed nothing. Of 51 terms of two or three words that Zotero's search did not match, 42 found papers; 25 pairs of surnames cited in those papers and 10 terms on other subjects found nothing.
 
 ### Changed
+- New icon: a Z whose diagonal is the handle of a magnifier, with a dot in the lens. The old one was drawn for large sizes and blurred into a smudge in the toolbar. The toolbar, PDF reader and Tools menu version now takes its line colour from Zotero's theme, so it stays readable in dark mode.
 - The index now stays in memory until something changes it. It used to be read again on the first search more than five minutes after it was loaded.
 - Loading it is faster and takes much less memory. On a Mac with Apple Silicon and a library of 2,601 papers (about 150,000 passages): loading went from 5.3 s to 1.0 s, the first search after starting Zotero from 5.7 s to 1.5 s, and the peak memory above rest for that search, model included, from 6.1 GB to 1.6 GB. The top 20 results were the same.
 
@@ -17,12 +18,13 @@ All notable changes to ZotSeek - Semantic Search for Zotero will be documented i
 - Leaving a group no longer leaves the search dialog holding that group's local item ids. The group's passages stay in the index and are found again after rejoining.
 
 ### Technical
-- Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). For Word, the request was sent to Zotero the way Word's plugin sends it.
+- Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). In Word, one citation was also added from Zotero's own button, on a library of 2,601 papers.
 - Not tested: Word on Windows, Google Docs, and Windows and Linux in general.
 - The dialog has no plugin API, so `src/ui/citation-dialog-hook.ts` overrides methods on the objects of each open dialog, after checking that every member it uses exists. See [docs/SEARCH_ARCHITECTURE.md](docs/SEARCH_ARCHITECTURE.md#related-passages-in-the-citation-dialog).
 - The relevance floor is measured per embedding model on 20 fixed off-topic sentences and stored in the pref `zotseek.relevanceFloor`.
 - The cache is loaded in pages of 50 papers without passage text or abstracts (`src/core/vector-decoder.ts`, `src/core/embedding-cache.ts`). Every write to the index invalidates it, including for the copies held by other windows.
 - `SearchOptions` gains `candidateFilter`, and `SearchEngine` gains `bestSimilarity()` and `countPapers()`.
+- `icon-toolbar.svg` uses `context-fill`, which only resolves for SVGs loaded as images; `inlineThemeColor()` swaps it for `currentColor` in the copy inlined in the reader. The library button sets its own `fill`, because Zotero's rule for it sits on the id of the button ours is cloned from. The PNGs are rendered from `docs/images/icon.svg`.
 
 ---
 

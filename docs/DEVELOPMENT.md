@@ -322,7 +322,7 @@ zotseek/
 │       └── zotero-api.ts
 │
 ├── content/                  # Static content (copied to build)
-│   ├── icons/                # Plugin icons
+│   ├── icons/                # Plugin icons (see Icons under Building the Plugin)
 │   └── overlay.xhtml         # UI overlays
 │
 ├── locale/                   # Localization
@@ -664,6 +664,18 @@ npm run build:dev  # Development build (with sourcemaps)
 npm run watch      # Watch mode for development
 npm run typecheck  # Type-check gate (see below)
 ```
+
+### Icons
+
+`docs/images/icon.svg` is the master of the icon with the blue tile. The PNGs are rendered from it with librsvg (`brew install librsvg`):
+
+```bash
+rsvg-convert -w 96  docs/images/icon.svg -o content/icons/favicon.png
+rsvg-convert -w 48  docs/images/icon.svg -o content/icons/favicon@0.5x.png
+rsvg-convert -w 512 docs/images/icon.svg -o docs/images/icon.png
+```
+
+`content/icons/icon-toolbar.svg` is drawn separately on a 20 px grid, with no tile. Its lines use `context-fill` to follow Zotero's theme; `src/ui/icon-svg.ts` swaps that for `currentColor` in the copy inlined in the reader.
 
 ### Unit Tests (`npm test`)
 
