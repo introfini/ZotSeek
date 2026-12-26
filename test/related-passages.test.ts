@@ -227,6 +227,12 @@ test('a short term with neither is an empty list', async () => {
   assert.deepEqual(await findRelatedPassages('kahneman tversky', null, deps), []);
 });
 
+test('three authors and a year keep to the floor', async () => {
+  const { deps, calls } = fake();
+  await findRelatedPassages('Smith, Jones, and Brown, 2020', null, deps);
+  assert.equal(+calls.search[0].options.minSimilarity!.toFixed(3), 0.749);
+});
+
 test('a term is not found by the title stored in front of the passage', async () => {
   const { deps } = fake({
     hits: [hit(1, 0.7, { title: 'The white box paradox', chunkText: 'The white box paradox\n\nParticipants were recruited online for the study.' })],

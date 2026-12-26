@@ -65,10 +65,22 @@ export function looksLikeStatement(query: string): boolean {
 /** Two-letter words that do not name anything, besides the stopwords: particles of names, mostly. */
 const SMALL_WORDS = new Set('al da de di do du el en et he if la le me my no so um up us vs'.split(' '));
 
-/** The words that name a concept. Unlike contentWords(), two letters are enough: "AI ethics". */
+/** A year, as in "Smith and Jones 2020". */
+const YEAR = /(?:^|\D)(?:1[5-9]|20)\d\d(?!\d)/;
+
+/**
+ * The words that name a concept, lowercased. Unlike contentWords(), two letters
+ * are enough ("AI ethics"), and in capitals they are never a small word ("IT").
+ */
 function termWords(text: string): string[] {
-  const words = (text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-  return words.filter((w) => w.length > 1 && !STOPWORDS.has(w) && !SMALL_WORDS.has(w) && !/^\d+$/.test(w));
+  const words = (text || '').match(/[\p{L}\p{N}]+/gu) || [];
+  return words
+    .filter((word) => {
+      const w = word.toLowerCase();
+      if (/^[A-Z]{2}$/.test(word)) return true;
+      return w.length > 1 && !STOPWORDS.has(w) && !SMALL_WORDS.has(w) && !/^\d+$/.test(w);
+    })
+    .map((word) => word.toLowerCase());
 }
 
 /**
@@ -78,17 +90,19 @@ function termWords(text: string): string[] {
  */
 export function isWorthSearching(query: string): boolean {
   if (looksLikeStatement(query)) return true;
-  if (/(?:^|\D)(?:1[5-9]|20)\d\d(?!\d)/.test(query || '')) return false;
+  if (YEAR.test(query || '')) return false;
   return termWords(query).length >= 2;
 }
 
 /**
  * Whether the text can be the name of a concept, by the words that carry it:
- * "the white box paradox" is one too, though it has the length of a statement.
+ * "the white box paradox" is one too, though it has the length of a statement,
+ * and so is "human-in-the-loop machine learning".
  */
 export function isTerm(query: string): boolean {
   const count = termWords(query).length;
-  return !hasCjk(query) && count >= 2 && count <= 3;
+  if (hasCjk(query) || YEAR.test(query || '') || count < 2) return false;
+  return count <= 3 || !looksLikeStatement(query);
 }
 
 /** Whether one word is the other, or its plural. */

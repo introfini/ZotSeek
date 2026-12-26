@@ -86,7 +86,7 @@ test('content words and CJK detection, on repeated calls', () => {
 });
 
 test('the name of a concept is worth searching for, an author and year is not', () => {
-  for (const q of ['white box paradox', 'algorithm aversion', 'levels of automation', 'AI ethics', 'trust in AI', 'a whole sentence about language models']) {
+  for (const q of ['white box paradox', 'algorithm aversion', 'levels of automation', 'AI ethics', 'trust in AI', 'IT governance', 'US healthcare', 'a whole sentence about language models']) {
     assert.equal(isWorthSearching(q), true, q);
   }
   for (const q of ['', 'smith', 'paradox', 'smith 2020', 'Smith and Jones 2020', 'smith, jones (1998)', 'the of', 'industry 4.0', 'smith et al', 'de la cruz']) {
@@ -123,10 +123,11 @@ test('every word of a term has to be there, those of two letters too', () => {
 });
 
 test('a term is told by its words, not by its small ones', () => {
-  for (const q of ['white box paradox', 'the white box paradox', 'trust and human reliance', 'trust in AI']) {
+  for (const q of ['white box paradox', 'the white box paradox', 'trust and human reliance', 'trust in AI', 'IT governance',
+    'human-AI trust calibration', 'human-in-the-loop machine learning']) {
     assert.equal(isTerm(q), true, q);
   }
-  for (const q of ['paradox', 'retrieval improves accuracy of language models', '检索增强生成可以减少幻觉']) {
+  for (const q of ['paradox', 'Smith Jones Brown 2020', 'Smith, Jones, and Brown, 2020', 'retrieval improves accuracy of language models', '检索增强生成可以减少幻觉']) {
     assert.equal(isTerm(q), false, q);
   }
 });
