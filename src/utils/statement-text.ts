@@ -52,8 +52,7 @@ export function hasCjk(text: string): boolean {
 
 /**
  * Whether the typed text reads as a statement to support rather than as an
- * author, a year or a title fragment. Those are what Zotero's own search is
- * for, and running the model on "smith 2020" only adds noise.
+ * author, a year or a few words of a title.
  */
 export function looksLikeStatement(query: string): boolean {
   const text = (query || '').trim();
@@ -61,6 +60,32 @@ export function looksLikeStatement(query: string): boolean {
   if (countCjk(text) >= 6) return true;
   const words = contentWords(text).filter((w) => !/^\d+$/.test(w));
   return words.length >= 3 && text.split(/\s+/).length >= 4;
+}
+
+/**
+ * Whether to search for the typed text: a statement, or two or more words that
+ * can name a concept ("white box paradox"). An author or a year is what Zotero's
+ * own search is for, and running the model on "smith 2020" only adds noise.
+ */
+export function isWorthSearching(query: string): boolean {
+  if (looksLikeStatement(query)) return true;
+  if (/(?:^|\D)(?:1[5-9]|20)\d\d(?!\d)/.test(query || '')) return false;
+  return contentWords(query).filter((w) => !/^\d+$/.test(w)).length >= 2;
+}
+
+/** A word without its plural and cut to 7 letters, so that two forms of it compare equal. */
+function wordRoot(word: string): string {
+  return (word.length > 3 ? word.replace(/s$/, '') : word).slice(0, 7);
+}
+
+/** Whether one sentence of the text has all the words of the term, in any order. */
+export function holdsTerm(text: string, term: string): boolean {
+  const roots = contentWords(term).map(wordRoot);
+  if (!roots.length) return false;
+  return displaySentences(text).some((sentence) => {
+    const words = new Set(contentWords(sentence).map(wordRoot));
+    return roots.every((root) => words.has(root));
+  });
 }
 
 /** A stored passage as text to show, without the title it is stored behind. */

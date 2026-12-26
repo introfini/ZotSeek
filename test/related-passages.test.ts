@@ -27,6 +27,8 @@ test('text without spaces keeps its order', () => {
   assert.deepEqual(reorderBySharedWords('检索增强生成可以减少幻觉', p, 0.1), p);
 });
 
+const SENTENCE = 'explanations increase trust in automated advice';
+
 const hit = (itemPk: number, similarity: number, extra: Partial<SearchResult> = {}): SearchResult => ({
   itemPk, itemId: itemPk * 10, libraryKey: 'user', itemKey: `KEY${itemPk}`,
   title: `Paper ${itemPk}`, similarity, textSource: 'content', chunkText: `passage ${itemPk}`, ...extra,
@@ -75,16 +77,16 @@ function fake(options: { hits?: SearchResult[]; keys?: string[]; percent?: numbe
 
 test('searches for 30 papers above the floor of the model', async () => {
   const { deps, calls } = fake();
-  await findRelatedPassages('a sentence', null, deps);
+  await findRelatedPassages(SENTENCE, null, deps);
   assert.equal(calls.search.length, 1);
-  assert.equal(calls.search[0].text, 'a sentence');
+  assert.equal(calls.search[0].text, SENTENCE);
   assert.equal(calls.search[0].options.topK, 30);
   assert.equal(+calls.search[0].options.minSimilarity!.toFixed(3), 0.749);
 });
 
 test('a higher minimum set by the person wins over the floor', async () => {
   const { deps, calls } = fake({ percent: 80 });
-  await findRelatedPassages('a sentence', null, deps);
+  await findRelatedPassages(SENTENCE, null, deps);
   assert.equal(calls.search[0].options.minSimilarity, 0.8);
 });
 
@@ -109,24 +111,24 @@ test('the abstract has no page, a passage of the body keeps its own', async () =
       hit(2, 0.8, { textSource: 'findings', pageNumber: 1 }),
     ],
   });
-  const found = await findRelatedPassages('a sentence', null, deps);
+  const found = await findRelatedPassages(SENTENCE, null, deps);
   assert.deepEqual(found!.map((p) => p.page), [undefined, 1]);
 });
 
 test('a hit without a local id is left out', async () => {
   const { deps } = fake({ hits: [hit(1, 0.9, { itemId: undefined }), hit(2, 0.89, { itemId: -1 }), hit(3, 0.8)] });
-  const found = await findRelatedPassages('a sentence', null, deps);
+  const found = await findRelatedPassages(SENTENCE, null, deps);
   assert.deepEqual(found!.map((p) => p.itemPk), [3]);
 });
 
 test('nothing close enough is an empty list', async () => {
   const { deps } = fake();
-  assert.deepEqual(await findRelatedPassages('a sentence', null, deps), []);
+  assert.deepEqual(await findRelatedPassages(SENTENCE, null, deps), []);
 });
 
 test('notes never compete, in the search or in the calibration', async () => {
   const { deps, calls } = fake();
-  await findRelatedPassages('a sentence', null, deps);
+  await findRelatedPassages(SENTENCE, null, deps);
   const filter = calls.search[0].options.candidateFilter!;
   assert.equal(filter(candidate('user', 'note')), false);
   assert.equal(filter(candidate('user')), true);
@@ -136,7 +138,7 @@ test('notes never compete, in the search or in the calibration', async () => {
 
 test('a library limit refuses every other library but not in the calibration', async () => {
   const { deps, calls } = fake();
-  await findRelatedPassages('a sentence', [5], deps);
+  await findRelatedPassages(SENTENCE, [5], deps);
   const filter = calls.search[0].options.candidateFilter!;
   assert.equal(filter(candidate('group:7')), true);
   assert.equal(filter(candidate('group:7', 'note')), false);
@@ -149,7 +151,7 @@ test('a library limit refuses every other library but not in the calibration', a
 
 test('each library is looked up once per search', async () => {
   const { deps, calls } = fake();
-  await findRelatedPassages('a sentence', [5], deps);
+  await findRelatedPassages(SENTENCE, [5], deps);
   const filter = calls.search[0].options.candidateFilter!;
   for (let i = 0; i < 3; i++) {
     filter(candidate('user'));
@@ -161,20 +163,20 @@ test('each library is looked up once per search', async () => {
 
 test('an empty index is null, with no calibration or search', async () => {
   const { deps, calls } = fake({ keys: [] });
-  assert.equal(await findRelatedPassages('a sentence', null, deps), null);
+  assert.equal(await findRelatedPassages(SENTENCE, null, deps), null);
   assert.deepEqual([calls.median.length, calls.search.length], [0, 0]);
 });
 
 test('libraries with nothing to search are null, with no calibration or search', async () => {
   const { deps, calls } = fake({ keys: ['user'] });
-  assert.equal(await findRelatedPassages('a sentence', [5], deps), null);
+  assert.equal(await findRelatedPassages(SENTENCE, [5], deps), null);
   assert.deepEqual([calls.median.length, calls.search.length], [0, 0]);
 });
 
 test('a calibration that fails rejects the search', async () => {
   const { deps, calls } = fake();
   deps.median = async () => { throw new Error('no calibration'); };
-  await assert.rejects(findRelatedPassages('a sentence', null, deps), /no calibration/);
+  await assert.rejects(findRelatedPassages(SENTENCE, null, deps), /no calibration/);
   assert.equal(calls.search.length, 0);
 });
 
@@ -190,15 +192,42 @@ test('by default the minimum and the medians come from the prefs', async () => {
   });
 
   // 101 is out of range, so the 30% default applies and the stored floor wins.
-  await findRelatedPassages('a sentence', null);
+  await findRelatedPassages(SENTENCE, null);
   zotero.prefs.set('zotseek.minSimilarityPercent', 90);
-  await findRelatedPassages('a sentence', null);
+  await findRelatedPassages(SENTENCE, null);
   assert.deepEqual(seen.map((s) => +s.toFixed(3)), [0.749, 0.9]);
 
   // Without a stored median it is measured and written back.
   zotero.prefs.delete('zotseek.relevanceFloor');
   zotero.Promise = { delay: async () => {} };
-  await findRelatedPassages('a sentence', null);
+  await findRelatedPassages(SENTENCE, null);
   const written = JSON.parse(zotero.prefs.get('zotseek.relevanceFloor') as string);
   assert.equal(written['nomic-embed-text-v1.5'].median, 0.6);
+});
+
+test('a short term also finds passages below the floor that hold its words', async () => {
+  const { deps, calls } = fake({
+    percent: 80,
+    hits: [
+      hit(1, 0.85, { chunkText: 'Close in meaning, with other words altogether.' }),
+      hit(2, 0.742, { chunkText: 'This is called the white-box paradox by its authors.' }),
+      hit(3, 0.741, { chunkText: 'Explanations made people rely on the system more.' }),
+    ],
+  });
+  const found = await findRelatedPassages('white box paradox', null, deps);
+  assert.deepEqual(found!.map((p) => p.itemPk).sort(), [1, 2]);
+  assert.equal(calls.search[0].options.minSimilarity, 0);
+  assert.equal(calls.search[0].options.topK, 30);
+});
+
+test('a short term with neither is an empty list', async () => {
+  const { deps } = fake({ hits: [hit(1, 0.56, { chunkText: 'Decisions under risk were studied for decades.' })] });
+  assert.deepEqual(await findRelatedPassages('kahneman tversky', null, deps), []);
+});
+
+test('a term is not found by the title stored in front of the passage', async () => {
+  const { deps } = fake({
+    hits: [hit(1, 0.7, { title: 'The white box paradox', chunkText: 'The white box paradox\n\nParticipants were recruited online for the study.' })],
+  });
+  assert.deepEqual(await findRelatedPassages('white box paradox', null, deps), []);
 });

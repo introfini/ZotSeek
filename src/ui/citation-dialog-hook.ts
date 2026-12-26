@@ -1,8 +1,8 @@
 /**
  * Related passages in one open Add/Edit Citation dialog.
  *
- * Zotero's dialog matches title, creator and year. When the typed text reads as
- * a statement and Zotero finds nothing for it, a last section shows the papers
+ * Zotero's dialog matches title, creator and year. When the typed text is
+ * worth searching for and Zotero finds nothing for it, a last section shows the papers
  * whose text is closest, each with the passage that matched.
  *
  * The dialog is Zotero's own window and has no plugin API, so methods are
@@ -13,7 +13,7 @@
  * Everything external comes in through HookDeps, so this runs in Node.
  */
 
-import { looksLikeStatement } from '../utils/statement-text';
+import { isWorthSearching } from '../utils/statement-text';
 
 /** Zotero builds the id of our section and of its header text from this. */
 export const GROUP_KEY = 'zotseek';
@@ -186,7 +186,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     try {
       if (!isActive() || zoteroMatched()) return false;
       if (current?.text === SearchHandler.searchValue) return current!.pending;
-      return typed !== null && looksLikeStatement(typed);
+      return typed !== null && isWorthSearching(typed);
     } catch (error) {
       report('awaitsOutcome', error);
       return false;
@@ -500,7 +500,7 @@ export function hookDialog(win: any, deps: HookDeps): () => void {
     const matched = zoteroMatched();
     if (current?.text === text && !matched) return;
     current = null;
-    if (matched || !looksLikeStatement(value)) return;
+    if (matched || !isWorthSearching(value)) return;
     const search: Search = { text, pending: true, message: null, rows: [] };
     current = search;
     void safely('search', () => run(search, asTyped(value)));

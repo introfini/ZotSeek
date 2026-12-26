@@ -728,17 +728,17 @@ This is useful for:
 
 ### Related Passages in the Citation Dialog
 
-Zotero's Add/Edit Citation dialog searches titles, creators and years. With ZotSeek you can also type or paste the sentence you are writing:
+Zotero's Add/Edit Citation dialog searches titles, creators and years. With ZotSeek you can also type or paste the sentence you are writing, or the name of a concept:
 
 1. Open the dialog from your word processor as usual, in **List** mode
-2. Type or paste the sentence
+2. Type or paste the sentence, or a term such as "white box paradox"
 3. If Zotero's own search matches nothing, a **Related passages** section lists up to 8 indexed papers close to the sentence, each with a passage from it
 4. Read the passage, then pick a paper with the arrow keys and Enter, or with a click. Nothing in this section is selected for you, so Enter alone cites nothing
 
 A paper that is close in meaning does not necessarily support your sentence: it can be on the same subject and say something else, or the opposite. The passage is there so you can check.
 
-- **When it appears:** Zotero's search always runs first, and when it matches something (by title, or by author and year) the dialog behaves as it does without ZotSeek. The text has to read as a statement: at least four words, three of them carrying meaning, or six Chinese, Japanese or Korean characters. It does not appear in Library mode or when adding notes or annotations.
-- **What it searches:** papers indexed with the active embedding model, so index your library first. When nothing is close enough, the dialog says so. Your notes are never searched or shown here.
+- **When it appears:** Zotero's search always runs first, and when it matches something (by title, or by author and year) the dialog behaves as it does without ZotSeek. It needs at least two words that carry meaning, or six Chinese, Japanese or Korean characters. A short text with a year ("Smith and Jones 2020") is left to Zotero. It does not appear in Library mode or when adding notes or annotations.
+- **What it searches:** papers indexed with the active embedding model, so index your library first. For a sentence, that means papers close in meaning. For a term of two or three words it also means papers whose closest passage has all its words in one sentence. When nothing is found, the dialog says so. Your notes are never searched or shown here.
 - **Page and locator:** "PDF p. 4" is the page of the PDF, which may differ from the printed page. For a paper whose PDF could not be read page by page when it was indexed, the number is an estimate. For a paper picked from this section, a locator in your sentence ("chapter 5") is not put in the citation.
 - **Speed:** on a Mac with Apple Silicon and a library of 2,601 papers, the first sentence after starting Zotero took 1.9 s (4.2 s the one time ZotSeek measures what counts as close for a model) and later ones 0.55 to 0.7 s.
 - **Turning it off:** **Settings → ZotSeek → Search Settings → "Show related passages when adding a citation"**. The change applies to the next dialog you open.

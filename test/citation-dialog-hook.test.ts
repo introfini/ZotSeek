@@ -632,7 +632,7 @@ describe('when our search runs', () => {
   });
 
   for (const text of ['smith 2020', '']) {
-    test(`"${text}" is not a statement`, async () => {
+    test(`"${text}" is not searched for`, async () => {
       const dialog = fakeDialog();
       const { calls } = hook(dialog, { [text]: hits(7) });
       await dialog.type('doe'); // Zotero does not search for the text it has
@@ -641,6 +641,14 @@ describe('when our search runs', () => {
       assert.deepEqual(calls.messages, [null]);
     });
   }
+
+  test('the name of a concept is searched for', async () => {
+    const dialog = fakeDialog();
+    const { calls } = hook(dialog, { 'white box paradox': hits(7) });
+    await dialog.type('white box paradox');
+    assert.deepEqual(calls.find.length, 1);
+    assert.deepEqual(dialog.ours(), [7]);
+  });
 
   test('Library mode is left alone', async () => {
     const dialog = fakeDialog();
@@ -767,8 +775,8 @@ describe('the text we search for', () => {
     assert.deepEqual(calls.find, [[text, null]]);
   });
 
-  test('does not decide whether there is a statement: what Zotero searches for does', async () => {
-    const { texts } = await found('trust and use models'); // four words as typed, three without the "and"
+  test('does not decide whether we search: what Zotero searches for does', async () => {
+    const { texts } = await found('smith chapter 5'); // two words as typed, one without the locator
     assert.deepEqual(texts, []);
   });
 

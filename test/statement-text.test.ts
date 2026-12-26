@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  bestSentence, contentWords, displaySentences, hasCjk, looksLikeStatement, matchedText,
+  bestSentence, contentWords, displaySentences, hasCjk, holdsTerm, isWorthSearching, looksLikeStatement, matchedText,
 } from '../src/utils/statement-text';
 
 test('author, year and short title queries are left to Zotero', () => {
@@ -83,4 +83,30 @@ test('content words and CJK detection, on repeated calls', () => {
   assert.equal(hasCjk('幻觉'), true);
   assert.equal(hasCjk('幻觉'), true);
   assert.equal(hasCjk('hallucination'), false);
+});
+
+test('the name of a concept is worth searching for, an author and year is not', () => {
+  for (const q of ['white box paradox', 'algorithm aversion', 'levels of automation', 'a whole sentence about language models']) {
+    assert.equal(isWorthSearching(q), true, q);
+  }
+  for (const q of ['', 'smith', 'paradox', 'smith 2020', 'Smith and Jones 2020', 'smith, jones (1998)', 'the of', 'industry 4.0']) {
+    assert.equal(isWorthSearching(q), false, q);
+  }
+});
+
+test('a term is held by a passage with all its words in one sentence', () => {
+  const inOne = 'We begin with the data. This is known as the white-box paradox in the literature.';
+  assert.equal(holdsTerm(inOne, 'white box paradox'), true);
+  assert.equal(holdsTerm(inOne, 'White Box Paradoxes'), true);
+  assert.equal(holdsTerm('The box was white in all of the trials. This is a paradox of the design.', 'white box paradox'), false);
+});
+
+test('a term is found in the plural, the possessive and with small words between', () => {
+  assert.equal(holdsTerm('These are boundary objects between the two teams.', 'boundary object'), true);
+  assert.equal(holdsTerm("This is an instance of Goodhart's law in practice.", 'goodhart law'), true);
+  assert.equal(holdsTerm('The level of automation was set by the operator.', 'levels of automation'), true);
+});
+
+test('a text with no words to look for is held by nothing', () => {
+  assert.equal(holdsTerm('Any sentence that is long enough to show.', 'of the'), false);
 });
