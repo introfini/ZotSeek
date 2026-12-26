@@ -2,7 +2,9 @@
 
 All notable changes to ZotSeek - Semantic Search for Zotero will be documented in this file.
 
-## [Unreleased]
+## [2.0.0-beta.1] - 2026-12-26
+
+ZotSeek now also works where you write: in Zotero's citation dialog. Nothing is removed, the database format is the same and nothing has to be indexed again.
 
 ### Added
 - **Related passages in Zotero's citation dialog.** Type or paste a sentence, or a term such as "white box paradox", in the Add/Edit Citation dialog (List mode, citing items): when Zotero's own title, creator and year search matches nothing, a **Related passages via ZotSeek** section lists up to 8 indexed papers close to it, each with a passage from it and, when known, the PDF page. A paper that is close in meaning does not necessarily support the sentence, so read the passage. None of these results is selected for you: pick one with the arrow keys and Enter, or with a click. When nothing is close enough the dialog says so. Notes are never searched or shown there, papers already in the citation are not repeated, and a locator in the sentence ("chapter 5") is not put in the citation for a paper picked from the section. On by default; turn it off under **Settings → ZotSeek → Search Settings**. In English and Chinese (zh-CN).
@@ -19,7 +21,7 @@ All notable changes to ZotSeek - Semantic Search for Zotero will be documented i
 
 ### Technical
 - Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). In Word, one citation was also added from Zotero's own button, on a library of 2,601 papers.
-- Not tested: Word on Windows, Google Docs, and Windows and Linux in general.
+- Not tested: Google Docs, Word on Windows, and Windows and Linux in general.
 - The dialog has no plugin API, so `src/ui/citation-dialog-hook.ts` overrides methods on the objects of each open dialog, after checking that every member it uses exists. See [docs/SEARCH_ARCHITECTURE.md](docs/SEARCH_ARCHITECTURE.md#related-passages-in-the-citation-dialog).
 - The relevance floor is measured per embedding model on 20 fixed off-topic sentences and stored in the pref `zotseek.relevanceFloor`.
 - The cache is loaded in pages of 50 papers without passage text or abstracts (`src/core/vector-decoder.ts`, `src/core/embedding-cache.ts`). Every write to the index invalidates it, including for the copies held by other windows.
