@@ -20,8 +20,8 @@ ZotSeek now also works where you write: in Zotero's citation dialog. Nothing is 
 - Leaving a group no longer leaves the search dialog holding that group's local item ids. The group's passages stay in the index and are found again after rejoining.
 
 ### Technical
-- Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). In Word, one citation was also added from Zotero's own button, on a library of 2,601 papers.
-- Not tested: Google Docs, Word on Windows, and Windows and Linux in general.
+- Tested on macOS: the citation dialog on Zotero 11.0, 10.0.11, 9.0.6 and 8.0.5, and end to end on 11.0 in LibreOffice and Word for Mac (new citation, second citation, a paper added to an existing citation, bibliography). In Word, one citation was also added from Zotero's own button, on a library of 2,601 papers. In Google Docs (Chrome, Zotero Connector 5.0.218, Zotero 11.0): two citations, one from a sentence and one from a term, and the bibliography.
+- Not tested: Word on Windows, and Windows and Linux in general.
 - The dialog has no plugin API, so `src/ui/citation-dialog-hook.ts` overrides methods on the objects of each open dialog, after checking that every member it uses exists. See [docs/SEARCH_ARCHITECTURE.md](docs/SEARCH_ARCHITECTURE.md#related-passages-in-the-citation-dialog).
 - The relevance floor is measured per embedding model on 20 fixed off-topic sentences and stored in the pref `zotseek.relevanceFloor`.
 - The cache is loaded in pages of 50 papers without passage text or abstracts (`src/core/vector-decoder.ts`, `src/core/embedding-cache.ts`). Every write to the index invalidates it, including for the copies held by other windows.
