@@ -20,11 +20,11 @@ function message(file: string, id: string): string | null {
 
 const STRINGS: Array<[file: string, id: string, en: string, zh: string]> = [
   ['zotseek-menu.ftl', 'integration-citationDialog-section-zotseek',
-    'Related passages ({ $count })', '相关段落 ({ $count })'],
+    'Related passages via ZotSeek ({ $count })', 'ZotSeek 相关段落 ({ $count })'],
   ['zotseek-menu.ftl', 'zotseek-citation-searching',
-    'Searching your indexed papers…', '正在搜索已索引的文献…'],
+    'ZotSeek is searching your indexed papers…', 'ZotSeek 正在搜索已索引的文献…'],
   ['zotseek-menu.ftl', 'zotseek-citation-empty',
-    'No related passages among your indexed papers', '已索引的文献中没有相关段落'],
+    'ZotSeek found no related passages in your indexed papers', 'ZotSeek 在已索引的文献中未找到相关段落'],
   ['zotseek-menu.ftl', 'zotseek-citation-page', 'PDF p. { $page }', 'PDF 第 { $page } 页'],
   ['zotseek.ftl', 'zotseek-pref-citationDialog',
     '.label = Show related passages when adding a citation', '.label = 添加引注时显示相关段落'],
